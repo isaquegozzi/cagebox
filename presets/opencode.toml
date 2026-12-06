@@ -1,0 +1,61 @@
+# CageBox Built-in Preset: OpenCode (`opencode`)
+# Least-privilege profile for OpenCode CLI + child MCP servers.
+# Tip: Override `network.allow_domains` in your project's cagebox.toml to keep only the single LLM provider you use.
+# CageBox automatically withholds any provider API key whose domain is NOT in the effective `network.allow_domains`.
+
+[preset]
+name = "opencode"
+description = "OpenCode CLI (multi-provider egress with domain-bound API key forwarding, ephemeral XDG overlay)"
+command_hint = "opencode"
+
+[agent_state]
+seed_ro_paths = [
+  "~/.config/opencode/opencode.json",
+  "~/.local/share/opencode/auth.json",
+]
+env_redirect = { XDG_CONFIG_HOME = "$CAGEBOX_AGENT_HOME/config", XDG_DATA_HOME = "$CAGEBOX_AGENT_HOME/data", XDG_CACHE_HOME = "$CAGEBOX_AGENT_HOME/cache" }
+
+[filesystem]
+read_only_paths = [
+  "~/.cargo/bin",
+  "~/.rustup",
+  "~/.nvm",
+  "~/.local/share/mise",
+]
+read_write_paths = []
+
+[network]
+default_action = "deny"
+allow_domains = [
+  "api.anthropic.com",
+  "api.openai.com",
+  "generativelanguage.googleapis.com",
+  "openrouter.ai",
+  "models.dev",
+]
+allow_ports = [443]
+allow_plain_http = false
+allow_ip_literals = false
+block_private_ips = true
+allow_loopback_bind = true
+allow_loopback_bind_tier2 = false
+
+[environment]
+mode = "allowlist"
+allow_vars = [
+  "TERM",
+  "COLORTERM",
+  "LANG",
+  "LC_ALL",
+  "USER",
+  "LOGNAME",
+  "HOME",
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "OPENROUTER_API_KEY",
+  "NO_COLOR",
+]
+# Provider keys are only forwarded when their corresponding domain is present in effective `allow_domains`.
+domain_bound_vars = { ANTHROPIC_API_KEY = "api.anthropic.com", OPENAI_API_KEY = "api.openai.com", GEMINI_API_KEY = "generativelanguage.googleapis.com", OPENROUTER_API_KEY = "openrouter.ai" }
+allow_ssh_auth_sock = false

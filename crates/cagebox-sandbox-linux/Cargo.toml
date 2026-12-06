@@ -1,0 +1,22 @@
+[package]
+name = "cagebox-sandbox-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Linux kernel containment (Landlock ABI v1-v10, userns/netns/mountns/pidns, SCM_RIGHTS proxy bridge, seccomp-bpf, PTY proxy) for CageBox"
+
+[lints]
+workspace = true
+
+[dependencies]
+cagebox-policy.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+libc.workspace = true
+seccompiler.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

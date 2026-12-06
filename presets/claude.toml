@@ -1,0 +1,57 @@
+# CageBox Built-in Preset: Claude Code (`claude`)
+# Least-privilege profile for Anthropic's Claude Code CLI + child MCP servers.
+# Uses Ephemeral Agent-State Overlay by default so the agent cannot poison host ~/.claude/settings.json or CLAUDE.md.
+
+[preset]
+name = "claude"
+description = "Anthropic Claude Code CLI (API-minimal egress, ephemeral ~/.claude overlay)"
+command_hint = "claude"
+
+[agent_state]
+# Seeded read-only into the per-session ephemeral overlay (host files are NEVER modified unless host_rw opted in).
+seed_ro_paths = [
+  "~/.claude/.credentials.json",
+  "~/.claude/settings.json",
+]
+# Redirect Claude Code's config dir to the isolated per-session overlay inside the sandbox.
+env_redirect = { CLAUDE_CONFIG_DIR = "$CAGEBOX_AGENT_HOME/.claude" }
+
+[filesystem]
+read_only_paths = [
+  "~/.cargo/bin",
+  "~/.rustup",
+  "~/.nvm",
+  "~/.local/share/mise",
+]
+read_write_paths = []
+
+[network]
+default_action = "deny"
+# Minimal API-only default; add "claude.ai" in project cagebox.toml only if using OAuth web login inside the sandbox.
+allow_domains = [
+  "api.anthropic.com",
+]
+allow_ports = [443]
+allow_plain_http = false
+allow_ip_literals = false
+block_private_ips = true
+allow_loopback_bind = true
+allow_loopback_bind_tier2 = false
+
+[environment]
+mode = "allowlist"
+allow_vars = [
+  "TERM",
+  "COLORTERM",
+  "LANG",
+  "LC_ALL",
+  "USER",
+  "LOGNAME",
+  "HOME",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_MODEL",
+  "NO_COLOR",
+]
+domain_bound_vars = { ANTHROPIC_API_KEY = "api.anthropic.com" }
+allow_ssh_auth_sock = false

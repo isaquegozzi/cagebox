@@ -1,0 +1,54 @@
+# CageBox Built-in Preset: Antigravity CLI (`agy`)
+# Least-privilege profile for Antigravity CLI + child MCP servers.
+# Uses Ephemeral Agent-State Overlay so the agent cannot poison host ~/.gemini/settings.json or plugins.
+
+[preset]
+name = "agy"
+description = "Antigravity CLI (Google AI / Cloud Code egress, ephemeral ~/.gemini overlay)"
+command_hint = "agy"
+
+[agent_state]
+seed_ro_paths = [
+  "~/.gemini/oauth_creds.json",
+]
+env_redirect = { XDG_CONFIG_HOME = "$CAGEBOX_AGENT_HOME/config", XDG_DATA_HOME = "$CAGEBOX_AGENT_HOME/data", XDG_CACHE_HOME = "$CAGEBOX_AGENT_HOME/cache" }
+
+[filesystem]
+read_only_paths = [
+  "~/.cargo/bin",
+  "~/.rustup",
+  "~/.nvm",
+  "~/.local/share/mise",
+]
+read_write_paths = []
+
+[network]
+default_action = "deny"
+allow_domains = [
+  "generativelanguage.googleapis.com",
+  "cloudcode-pa.googleapis.com",
+  "oauth2.googleapis.com",
+]
+allow_ports = [443]
+allow_plain_http = false
+allow_ip_literals = false
+block_private_ips = true
+allow_loopback_bind = true
+allow_loopback_bind_tier2 = false
+
+[environment]
+mode = "allowlist"
+allow_vars = [
+  "TERM",
+  "COLORTERM",
+  "LANG",
+  "LC_ALL",
+  "USER",
+  "LOGNAME",
+  "HOME",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "NO_COLOR",
+]
+domain_bound_vars = { GEMINI_API_KEY = "generativelanguage.googleapis.com", GOOGLE_API_KEY = "generativelanguage.googleapis.com" }
+allow_ssh_auth_sock = false

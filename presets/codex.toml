@@ -1,0 +1,56 @@
+# CageBox Built-in Preset: OpenAI Codex CLI (`codex`)
+# Least-privilege profile for OpenAI Codex CLI + child MCP servers.
+# Uses Ephemeral Agent-State Overlay by default so the agent cannot poison host ~/.codex/config.toml or AGENTS.md.
+
+[preset]
+name = "codex"
+description = "OpenAI Codex CLI (API-minimal egress, ephemeral ~/.codex overlay)"
+command_hint = "codex"
+
+[agent_state]
+seed_ro_paths = [
+  "~/.codex/auth.json",
+  "~/.codex/config.toml",
+]
+env_redirect = { CODEX_HOME = "$CAGEBOX_AGENT_HOME/.codex" }
+
+[filesystem]
+read_only_paths = [
+  "~/.cargo/bin",
+  "~/.rustup",
+  "~/.nvm",
+  "~/.local/share/mise",
+]
+read_write_paths = []
+
+[network]
+default_action = "deny"
+# Minimal API-only default; add "auth.openai.com" / "chatgpt.com" in project cagebox.toml only if using ChatGPT OAuth login.
+allow_domains = [
+  "api.openai.com",
+]
+allow_ports = [443]
+allow_plain_http = false
+allow_ip_literals = false
+block_private_ips = true
+allow_loopback_bind = true
+allow_loopback_bind_tier2 = false
+
+[environment]
+mode = "allowlist"
+allow_vars = [
+  "TERM",
+  "COLORTERM",
+  "LANG",
+  "LC_ALL",
+  "USER",
+  "LOGNAME",
+  "HOME",
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+  "OPENAI_ORG_ID",
+  "OPENAI_PROJECT",
+  "NO_COLOR",
+]
+domain_bound_vars = { OPENAI_API_KEY = "api.openai.com" }
+allow_ssh_auth_sock = false

@@ -1,0 +1,20 @@
+[package]
+name = "cagebox-sandbox-macos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "macOS Seatbelt (sandbox-exec -f) profile compiler, firmlink/Mach hardening, PTY proxy, and runner for CageBox"
+
+[lints]
+workspace = true
+
+[dependencies]
+cagebox-policy.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

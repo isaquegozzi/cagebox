@@ -1,0 +1,53 @@
+# CageBox Built-in Preset: Cursor Agent CLI (`cursor`)
+# Least-privilege profile for Cursor Agent CLI + child MCP servers.
+# Never exposes host GUI IDE directory (`~/.config/Cursor`) or writable `~/.cursor/mcp.json`.
+
+[preset]
+name = "cursor"
+description = "Cursor Agent CLI (Cursor API egress, ephemeral ~/.cursor overlay without GUI IDE exposure)"
+command_hint = "cursor-agent"
+
+[agent_state]
+seed_ro_paths = [
+  "~/.cursor/cli-config.json",
+]
+env_redirect = { CURSOR_CONFIG_DIR = "$CAGEBOX_AGENT_HOME/.cursor", XDG_CONFIG_HOME = "$CAGEBOX_AGENT_HOME/config" }
+
+[filesystem]
+read_only_paths = [
+  "~/.cargo/bin",
+  "~/.rustup",
+  "~/.nvm",
+  "~/.local/share/mise",
+]
+read_write_paths = []
+
+[network]
+default_action = "deny"
+allow_domains = [
+  "api2.cursor.sh",
+  "api3.cursor.sh",
+  "repo42.cursor.sh",
+]
+allow_ports = [443]
+allow_plain_http = false
+allow_ip_literals = false
+block_private_ips = true
+allow_loopback_bind = true
+allow_loopback_bind_tier2 = false
+
+[environment]
+mode = "allowlist"
+allow_vars = [
+  "TERM",
+  "COLORTERM",
+  "LANG",
+  "LC_ALL",
+  "USER",
+  "LOGNAME",
+  "HOME",
+  "CURSOR_API_KEY",
+  "NO_COLOR",
+]
+domain_bound_vars = { CURSOR_API_KEY = "api2.cursor.sh" }
+allow_ssh_auth_sock = false

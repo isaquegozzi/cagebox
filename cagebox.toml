@@ -1,0 +1,205 @@
+# CageBox Policy Configuration (v0.1)
+# Schema version: 1 — Fail-closed by default.
+# Merge semantics:
+#   - Omitted keys inherit from the selected preset/defaults.
+#   - Explicitly set arrays override the preset array (letting you trim domains/vars).
+#   - `hard_deny_paths`, `deny_vars`, `extra_*`, and `**/cagebox.toml` self-protection are ALWAYS additive (cannot be weakened).
+# Docs: docs/ARCHITECTURE.md | docs/THREAT_MODEL.md
+
+[cagebox]
+schema_version = 1
+# Optional base preset merged before this file: "claude" | "codex" | "opencode" | "cursor" | "agy"
+preset = "claude"
+
+[workspace]
+# "staged" (default, fail-closed, zero-TOCTOU): runs agent in an O(1) CoW clone with blocked .env* omitted.
+# "live"   (opt-in): runs directly in workspace (requires Linux mount-ns or macOS Seatbelt; discloses live race window).
+isolation = "staged"
+# "ephemeral_overlay" (default): seeds minimal agent config into a per-session overlay so the agent CANNOT poison
+#   ~/.claude/settings.json, ~/.codex/config.toml, ~/.cursor/mcp.json, ~/.config/opencode/plugins, or ~/.gemini/settings.json.
+# "host_rw" (requires allow_host_agent_config_write = true): mounts agent state RW on host (flagged in Receipt).
+agent_state_mode = "ephemeral_overlay"
+allow_host_agent_config_write = false
+# Redact inline URL credentials (e.g. https://token@github.com/...) in the staged copy of .git/config (host untouched).
+redact_git_remote_credentials = true
+# Isolate interactive child behind a dedicated PTY proxy to block TIOCSTI terminal keystroke injection on Linux & macOS.
+isolate_pty = true
+
+[filesystem]
+# Paths in $HOME that are NEVER allowed (always additive; policy loader rejects any allowlist entry resolving inside them).
+hard_deny_paths = [
+  "~/.ssh",
+  "~/.aws",
+  "~/.config/gh",
+  "~/.gnupg",
+  "~/.kube",
+  "~/.docker",
+  "~/.netrc",
+  "~/.npmrc",
+  "~/.pypirc",
+  "~/.git-credentials",
+  "~/.config/gcloud",
+  "~/.azure",
+  "~/.cargo/credentials",
+  "~/.cargo/credentials.toml",
+  "~/.gem/credentials",
+  "~/.composer/auth.json",
+  "~/.pgpass",
+  "~/.my.cnf",
+  "~/.terraform.d",
+  "~/.vault-token",
+  "~/.password-store",
+  "~/.local/share/keyrings",
+  "~/Library/Keychains",
+  "~/Library/LaunchAgents",
+  "~/Library/Group Containers",
+  "~/Library/Cookies",
+  "~/Library/Application Support/1Password",
+]
+
+# Sensitive files inside the workspace hidden from the agent (omitted in staged mode; strictly immutable on host during sync).
+deny_workspace_globs = [
+  ".env",
+  ".env.*",
+  "**/.env",
+  "**/.env.*",
+  "*.pem",
+  "*.key",
+  "*.p12",
+  "*.pfx",
+  "id_rsa",
+  "id_ed25519",
+]
+
+# Explicit exceptions to deny_workspace_globs (safe templates only).
+allow_workspace_globs = [
+  ".env.example",
+  ".env.sample",
+  ".env.template",
+  "**/.env.example",
+  "**/.env.sample",
+]
+
+# Additional read-only host paths (inherits from preset if omitted; never grant RW to bin dirs!).
+# read_only_paths = ["~/.cargo/bin", "~/.rustup"]
+
+# Additional read-write host paths beyond workspace, overlay, and session TMPDIR (prefer empty).
+read_write_paths = []
+
+[network]
+# Fail-closed: all egress denied unless matching allow_domains via CageBox Egress Proxy.
+default_action = "deny"
+# Uncomment to override (trim or expand) the selected preset's allow_domains:
+# allow_domains = [
+#   "api.anthropic.com",
+#   # Optional dev registries (opt-in consciously):
+#   # "registry.npmjs.org", "crates.io", "static.crates.io", "index.crates.io", "pypi.org", "files.pythonhosted.org",
+# ]
+
+# Only HTTP CONNECT tunnels on these ports are permitted by default.
+allow_ports = [443]
+# Reject plain (non-CONNECT) HTTP proxy requests by default to prevent port/keep-alive bypasses.
+allow_plain_http = false
+# Reject raw IP addresses (e.g. CONNECT 1.2.3.4:443) and all RFC1918/loopback/link-local/metadata/6to4/IPv4-mapped IPv6 targets.
+allow_ip_literals = false
+block_private_ips = true
+# Safe in Linux Tier 1 (private netns `lo`) and macOS (bound strictly to localhost:*).
+allow_loopback_bind = true
+# In Linux Tier 2 (no netns), Landlock BIND_TCP cannot restrict IP away from 0.0.0.0 — keep false unless you accept LAN exposure.
+allow_loopback_bind_tier2 = false
+# Anti-DoS proxy limits.
+max_connections = 128
+max_header_bytes = 8192
+header_timeout_secs = 10
+connect_timeout_secs = 10
+
+[environment]
+# "allowlist" starts from an empty env, hard-strips dangerous vars case-insensitively, and forwards only allowed vars.
+# Provider API keys are only forwarded if the corresponding provider domain is active in `network.allow_domains`.
+mode = "allowlist"
+# Omit `allow_vars` to inherit from the selected preset, or set it explicitly to override:
+# allow_vars = ["TERM", "COLORTERM", "LANG", "LC_ALL", "USER", "LOGNAME", "HOME", "ANTHROPIC_API_KEY"]
+
+# Always additive: extra variables stripped even if matched by a preset.
+deny_vars = []
+# Never forward SSH agent socket unless explicitly opted in.
+allow_ssh_auth_sock = false
+
+[handoff]
+# Trust-Handoff Quarantine Gate: holds deferred-execution mutations (create/modify/delete/type-swap) until diff approval.
+# Note: `**/cagebox.toml`, `**/.cagebox.toml`, and protected `.env*` paths are ALWAYS quarantined (inviolable).
+enabled = true
+# Do NOT sync mutations inside `.git/**` back to host in staged mode (prevents .git/modules, info/attributes, objects/stash smuggling).
+sync_git_dir = false
+# Quarantine working-tree Git vectors (.gitmodules, .gitattributes, .githooks/**, .husky/**) and all `.git/**` if sync_git_dir=true.
+quarantine_git_vectors = true
+# Quarantine local agent/MCP/IDE configs (.mcp.json, .claude/**, .cursor/**, .vscode/**, .idea/**, opencode.json, .gemini/**, CLAUDE.md, AGENTS.md).
+quarantine_ide_and_agent_vectors = true
+# Semantic JSON/TOML inspection of package.json (all scripts.*, bin, gypfile, overrides, packageManager), binding.gyp, Cargo.toml (build, proc-macro, patch).
+quarantine_package_and_cargo_manifests = true
+# Quarantine build/CI/toolchain files (Makefile, Justfile, build.rs, .cargo/config*, setup.py, pyproject.toml, *.pth, .github/workflows/**, .devcontainer/**, Dockerfile*, mise.toml, vite/webpack/next/eslint/jest configs, etc.).
+quarantine_build_and_ci_files = true
+# Quarantine .envrc, .direnv/**, shell RCs, .npmrc, .pypirc, .netrc.
+quarantine_shell_and_rc = true
+# Quarantine any new/modified file gaining +x mode OR executable magic bytes (ELF/Mach-O/PE/WASM/shebang) OR executable extensions.
+quarantine_new_executables = true
+# Quarantine/block symlinks resolving outside workspace root or cross-boundary hardlinks.
+quarantine_escaping_links = true
+# Never sync ephemeral build/dependency caches from staging back to host (regenerable & common backdoor hiding spots).
+ignore_ephemeral_dirs = [
+  "target/**",
+  "node_modules/**",
+  ".venv/**",
+  "__pycache__/**",
+]
+# Always additive: extra custom globs to force into quarantine.
+extra_quarantine_globs = []
+
+[snapshot]
+# Automatic pre-session and post-session full-state snapshots (tracked + untracked + SQLite Online Backup API).
+enabled = true
+# Periodic checkpoint interval in seconds while the agent runs (0 disables periodic checkpoints).
+checkpoint_interval_secs = 60
+# Heavy ephemeral directories excluded from CAS snapshots (NEVER excludes *.db / *.sqlite* or __pycache__/**).
+exclude_globs = [
+  "target/**",
+  "node_modules/**",
+  ".venv/**",
+]
+# Anti-DoS & sparse-file caps.
+max_file_size_bytes = 104857600
+max_files = 100000
+# Maximum retained snapshots per project before LRU pruning (always preserves pre-session of active/latest session).
+max_snapshots = 50
+# Prefer zero-copy CoW clones (Btrfs FICLONE / APFS clonefile) when staging on the same mountpoint.
+prefer_cow = true
+
+[spiral]
+# Revert-Spiral Detector: real-time FS watcher (`notify`, tracking Rename/MOVED_TO) + checkpoint history.
+enabled = true
+oscillation_threshold = 2
+max_edits_per_file = 6
+window_secs = 300
+# Action on trigger: "warn" | "pause" | "abort"
+on_spiral = "warn"
+
+[linux]
+# Minimum Landlock ABI for Tier 1 (userns+netns+mountns+pidns); Tier 2 additionally requires ABI >= 4 for TCP enforcement.
+min_landlock_abi = 1
+# If true, fail closed instead of falling back from Tier 1 to Tier 2 on systems with restricted unprivileged userns (e.g., default Ubuntu 24.04).
+strict_netns = false
+# Enable seccomp-bpf hardening in BOTH Tier 1 & Tier 2 (AUDIT_ARCH/no-x32, 32-bit masked TIOCSTI, io_uring, ptrace, keyctl, UDP/raw in Tier 2).
+enable_seccomp = true
+# In Tier 2 on kernels with Landlock ABI < v9, optionally block AF_UNIX connect() via seccomp if compatible with your agent.
+strict_unix_sockets_tier2 = false
+
+[macos]
+# Deny /private/var/run/mDNSResponder & com.apple.mDNSResponder by default so DNS covert channels cannot bypass the proxy.
+allow_local_dns = false
+# Fail closed if already inside an outer Seatbelt sandbox (forbidden-sandbox-reinit).
+fail_on_nested_sandbox = true
+
+[windows]
+# Windows v0.1 provides Audit + Proxy + Win32 Job Object + Staged Workspace + Quarantine + Rewind,
+# NOT kernel-level FS/network containment. Must be explicitly acknowledged to run on Windows.
+allow_audit_only_mode = false

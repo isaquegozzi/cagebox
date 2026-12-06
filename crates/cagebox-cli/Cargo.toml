@@ -1,0 +1,34 @@
+[package]
+name = "cagebox-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CageBox single-binary CLI, session orchestrator, ephemeral agent-state overlay, and Windows honest audit/JobObject backend"
+
+[[bin]]
+name = "cagebox"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+cagebox-handoff.workspace = true
+cagebox-policy.workspace = true
+cagebox-sandbox-linux.workspace = true
+cagebox-sandbox-macos.workspace = true
+cagebox-snapshot.workspace = true
+chrono.workspace = true
+clap.workspace = true
+owo-colors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
