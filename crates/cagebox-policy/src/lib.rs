@@ -23,5 +23,6 @@ pub use sandbox::{
 pub use schema::{
     AgentStateSection, CageboxSection, EnvironmentMode, EnvironmentSection, FilesystemSection,
     HandoffSection, LinuxSection, MacosSection, NetworkAction, NetworkSection, Policy, RawPolicy,
-    SnapshotSection, SpiralAction, SpiralSection, WindowsSection, WorkspaceSection,
+    SnapshotSection, SpiralAction, SpiralSection, WindowsSection, WorkspaceSection, path_eq_ci,
+    path_starts_with_ci, paths_overlap_ci,
 };

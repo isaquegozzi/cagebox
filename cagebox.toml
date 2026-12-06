@@ -78,6 +78,7 @@ allow_workspace_globs = [
   ".env.template",
   "**/.env.example",
   "**/.env.sample",
+  "**/.env.template",
 ]
 
 # Additional read-only host paths (inherits from preset if omitted; never grant RW to bin dirs!).

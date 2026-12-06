@@ -7,6 +7,7 @@ use globset::Glob;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -374,6 +375,7 @@ impl Default for Policy {
                     ".env.template",
                     "**/.env.example",
                     "**/.env.sample",
+                    "**/.env.template",
                 ]
                 .into_iter()
                 .map(String::from)
@@ -842,10 +844,10 @@ impl Policy {
             }
         }
 
-        // Workspace itself must not reside inside OR contain a hard-denied path (HIGH-05)
+        // Workspace itself must not reside inside OR contain a hard-denied path (HIGH-05 / CRIT-M2-05)
         ensure_not_hard_denied(&workspace_root, &hard_deny_paths)?;
         for denied in &hard_deny_paths {
-            if denied.starts_with(&workspace_root) {
+            if paths_overlap_ci(&workspace_root, denied) {
                 return Err(PolicyError::HardDenyViolation {
                     allowed: workspace_root,
                     denied: denied.clone(),
@@ -1012,6 +1014,46 @@ pub fn resolve_path_best_effort(path: &Path) -> Result<PathBuf, PolicyError> {
     Ok(resolved)
 }
 
+fn normalize_component_ci(comp: Component<'_>) -> String {
+    match comp {
+        Component::Prefix(p) => p
+            .as_os_str()
+            .to_string_lossy()
+            .nfc()
+            .collect::<String>()
+            .to_lowercase(),
+        Component::RootDir => "/".to_string(),
+        Component::CurDir => ".".to_string(),
+        Component::ParentDir => "..".to_string(),
+        Component::Normal(s) => s.to_string_lossy().nfc().collect::<String>().to_lowercase(),
+    }
+}
+
+/// Returns `true` if `path` equals or is a descendant of `prefix` under Unicode NFC
+/// case-insensitive component comparison (`CRIT-M2-05`).
+pub fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
+    let p_comps: Vec<String> = path.components().map(normalize_component_ci).collect();
+    let pre_comps: Vec<String> = prefix.components().map(normalize_component_ci).collect();
+    if pre_comps.is_empty() || p_comps.len() < pre_comps.len() {
+        return false;
+    }
+    p_comps[..pre_comps.len()] == pre_comps[..]
+}
+
+/// Returns `true` if `a` and `b` represent the same path under Unicode NFC case-insensitive
+/// component comparison.
+pub fn path_eq_ci(a: &Path, b: &Path) -> bool {
+    let a_comps: Vec<String> = a.components().map(normalize_component_ci).collect();
+    let b_comps: Vec<String> = b.components().map(normalize_component_ci).collect();
+    a_comps == b_comps
+}
+
+/// Returns `true` if `a` and `b` are equal or one is an ancestor of the other under Unicode NFC
+/// case-insensitive component comparison (`CRIT-M2-05`).
+pub fn paths_overlap_ci(a: &Path, b: &Path) -> bool {
+    path_starts_with_ci(a, b) || path_starts_with_ci(b, a)
+}
+
 fn reject_root_or_home(path: &Path, home_dir: &Path, label: &str) -> Result<(), PolicyError> {
     if path == Path::new("/") || path.as_os_str().is_empty() {
         return Err(PolicyError::InvalidPath {
@@ -1019,7 +1061,7 @@ fn reject_root_or_home(path: &Path, home_dir: &Path, label: &str) -> Result<(), 
             reason: format!("{label} cannot be root '/' or empty"),
         });
     }
-    if path == home_dir {
+    if path_eq_ci(path, home_dir) {
         return Err(PolicyError::InvalidPath {
             path: path.display().to_string(),
             reason: format!("{label} cannot be '$HOME' itself (would expose ~/.ssh, ~/.aws, etc.)"),
@@ -1030,7 +1072,7 @@ fn reject_root_or_home(path: &Path, home_dir: &Path, label: &str) -> Result<(), 
 
 fn ensure_not_hard_denied(candidate: &Path, hard_denies: &[PathBuf]) -> Result<(), PolicyError> {
     for denied in hard_denies {
-        if candidate == denied || candidate.starts_with(denied) {
+        if path_starts_with_ci(candidate, denied) {
             return Err(PolicyError::HardDenyViolation {
                 allowed: candidate.to_path_buf(),
                 denied: denied.clone(),
@@ -1051,9 +1093,9 @@ fn resolve_checked_list(
         let resolved = resolve_path_best_effort(&expanded)?;
         reject_root_or_home(&resolved, home_dir, "allowed path")?;
         ensure_not_hard_denied(&resolved, hard_denies)?;
-        // Also reject allowing a parent directory that CONTAINS a hard-denied path (e.g. ~/.config!)
+        // Also reject allowing a parent directory that CONTAINS a hard-denied path (e.g. ~/.config or ~/.CONFIG!)
         for denied in hard_denies {
-            if denied.starts_with(&resolved) {
+            if paths_overlap_ci(&resolved, denied) {
                 return Err(PolicyError::HardDenyViolation {
                     allowed: resolved,
                     denied: denied.clone(),
