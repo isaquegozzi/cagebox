@@ -1214,6 +1214,7 @@ fn clone_regular_file(
     Ok(())
 }
 
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 enum CowOutcome {
     Cloned,
     Fallback,
@@ -1507,7 +1508,15 @@ fn seed_overlay_contents(
 
         // Fail-closed: reject intermediate directory symlinks (e.g. `~/.claude -> /etc`)
         // or relative traversal components between `canonical_home` and the seeded leaf file.
-        if resolved != expanded {
+        // On macOS, tolerate ONLY the OS root symlink alias (`/var` -> `/private/var`,
+        // `/tmp` -> `/private/tmp`, `/etc` -> `/private/etc`) for absolute seed paths.
+        let allowed_macos_private_alias = cfg!(target_os = "macos")
+            && !raw_seed.starts_with('~')
+            && expanded
+                .strip_prefix("/")
+                .ok()
+                .is_some_and(|rest| resolved == Path::new("/private").join(rest));
+        if resolved != expanded && !allowed_macos_private_alias {
             return Err(SnapshotError::SymlinkEscape(expanded));
         }
 

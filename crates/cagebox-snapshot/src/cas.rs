@@ -251,8 +251,14 @@ impl CasStore {
         }
 
         let backup_result = (|| -> Result<(), SnapshotError> {
+            // Canonicalize only the parent directory (resolving OS aliases such as macOS
+            // `/var -> /private/var`) while preserving the leaf filename so `SQLITE_OPEN_NOFOLLOW`
+            // strictly rejects any symlink at the DB target itself.
+            let src_open = canonicalize_parent_keep_leaf(src_path)?;
+            let tmp_open = canonicalize_parent_keep_leaf(&tmp_backup)?;
+
             let src_conn = Connection::open_with_flags(
-                src_path,
+                &src_open,
                 OpenFlags::SQLITE_OPEN_READ_ONLY
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX
                     | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -281,7 +287,7 @@ impl CasStore {
             }
 
             let mut dst_conn = Connection::open_with_flags(
-                &tmp_backup,
+                &tmp_open,
                 OpenFlags::SQLITE_OPEN_READ_WRITE
                     | OpenFlags::SQLITE_OPEN_CREATE
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -479,6 +485,20 @@ pub(crate) fn has_sqlite_magic(path: &Path) -> Result<bool, SnapshotError> {
     let mut header = [0u8; 16];
     let n = read_up_to(&mut f, &mut header)?;
     Ok(n == 16 && &header == SQLITE_MAGIC)
+}
+
+fn canonicalize_parent_keep_leaf(path: &Path) -> Result<PathBuf, SnapshotError> {
+    let Some(file_name) = path.file_name() else {
+        return Ok(path.to_path_buf());
+    };
+    let Some(parent) = path.parent() else {
+        return Ok(path.to_path_buf());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(path.to_path_buf());
+    }
+    let canon_parent = fs::canonicalize(parent)?;
+    Ok(canon_parent.join(file_name))
 }
 
 /// Validates SQLite companion sidecars (`-wal`, `-shm`, `-journal`) before invoking SQLite:

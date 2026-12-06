@@ -384,19 +384,34 @@ fn harden_recorder_permissions(db_path: &Path) -> Result<(), SnapshotError> {
     Ok(())
 }
 
+fn canonicalize_parent_keep_leaf(path: &Path) -> Result<PathBuf, SnapshotError> {
+    let Some(file_name) = path.file_name() else {
+        return Ok(path.to_path_buf());
+    };
+    let Some(parent) = path.parent() else {
+        return Ok(path.to_path_buf());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(path.to_path_buf());
+    }
+    let canon_parent = fs::canonicalize(parent)?;
+    Ok(canon_parent.join(file_name))
+}
+
 fn open_configured_connection(db_path: &Path) -> Result<Connection, SnapshotError> {
     if let Some(parent) = db_path.parent() {
         ensure_dir_private(parent)?;
     }
-    validate_recorder_paths(db_path)?;
+    let open_path = canonicalize_parent_keep_leaf(db_path)?;
+    validate_recorder_paths(&open_path)?;
 
     // Pre-create with strict 0600 permissions before SQLite opens it (no world-readable window).
     {
-        let _ = open_private_rw_file(db_path)?;
+        let _ = open_private_rw_file(&open_path)?;
     }
 
     let conn = Connection::open_with_flags(
-        db_path,
+        &open_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -409,7 +424,7 @@ fn open_configured_connection(db_path: &Path) -> Result<Connection, SnapshotErro
     conn.execute_batch(SCHEMA_SQL)?;
 
     // Harden DB and companion WAL/SHM permissions on Unix without following symlinks (`HIGH-M2-07`).
-    harden_recorder_permissions(db_path)?;
+    harden_recorder_permissions(&open_path)?;
 
     Ok(conn)
 }

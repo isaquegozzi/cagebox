@@ -874,6 +874,7 @@ fn remove_dir_all_force_non_unix(path: &Path, depth: usize) -> Result<(), Snapsh
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::permissions_set_readonly_false)] // Windows-only: clears DOS FILE_ATTRIBUTE_READONLY so deletion succeeds
 fn make_owner_writable_non_unix(path: &Path, meta: &fs::Metadata) -> Result<(), SnapshotError> {
     let mut perms = meta.permissions();
     if perms.readonly() {
