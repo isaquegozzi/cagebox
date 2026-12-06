@@ -836,7 +836,8 @@ pub fn compile_sbpl_profile_with_options(
          (subpath \"/private/var/db/timezone\")\n  \
          (subpath \"/private/var/db/dyld\")\n  \
          (subpath \"/private/var/select\")\n  \
-         (literal \"/private/var/db/xcode_select_link\"))\n",
+         (literal \"/private/var/db/xcode_select_link\")\n  \
+         (literal \"/Library/Preferences/com.apple.dt.Xcode.plist\"))\n",
     );
     if let Some(ref dev_dir) = extra_dev_dir_escaped {
         let _ = writeln!(sbpl, "(allow file-read* (subpath \"{dev_dir}\"))");
