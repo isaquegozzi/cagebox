@@ -554,10 +554,7 @@ mod macos_impl {
         {
             return false;
         }
-        if extra_rw_paths.iter().any(|rw| candidate.starts_with(rw)) {
-            return false;
-        }
-        true
+        !extra_rw_paths.iter().any(|rw| candidate.starts_with(rw))
     }
 
     /// Reaps the child process group (`SIGTERM` -> short grace -> `SIGKILL`) on exit or drop.
