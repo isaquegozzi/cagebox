@@ -840,6 +840,15 @@ pub fn compile_sbpl_profile_with_options(
     );
     if let Some(ref dev_dir) = extra_dev_dir_escaped {
         let _ = writeln!(sbpl, "(allow file-read* (subpath \"{dev_dir}\"))");
+        // Xcode 16+/26+ shims invoke xcodebuild which reads SharedFrameworks & SystemFrameworks
+        // from `/Applications/Xcode*.app/Contents` (still strictly scoped to that Xcode bundle).
+        if let Some(contents_dir) = Path::new(dev_dir.as_str()).parent()
+            && contents_dir.file_name().and_then(|n| n.to_str()) == Some("Contents")
+            && let Some(contents_str) = contents_dir.to_str()
+        {
+            let contents_esc = escape_sbpl_string(contents_str)?;
+            let _ = writeln!(sbpl, "(allow file-read* (subpath \"{contents_esc}\"))");
+        }
     }
     sbpl.push_str(
         "(allow file-read* file-write*\n  \
