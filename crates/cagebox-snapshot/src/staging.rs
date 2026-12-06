@@ -289,95 +289,150 @@ struct StagingContext<'a> {
 }
 
 fn clone_workspace_dir(
-    src_dir: &Path,
-    dst_dir: &Path,
-    rel_prefix: &str,
-    inside_git_dir: bool,
-    depth: usize,
+    root_src_dir: &Path,
+    root_dst_dir: &Path,
+    root_rel_prefix: &str,
+    root_inside_git_dir: bool,
+    root_depth: usize,
     ctx: &mut StagingContext<'_>,
 ) -> Result<(), SnapshotError> {
-    if depth > MAX_WALK_DEPTH {
-        return Err(SnapshotError::LimitExceeded(format!(
-            "staged workspace walk depth exceeded MAX_WALK_DEPTH ({MAX_WALK_DEPTH}) at '{}'",
-            src_dir.display()
-        )));
+    enum CloneWork {
+        Enter {
+            src_dir: PathBuf,
+            dst_dir: PathBuf,
+            rel_prefix: String,
+            inside_git_dir: bool,
+            depth: usize,
+        },
+        SetDirMode {
+            dst_path: PathBuf,
+            mode: u32,
+        },
     }
 
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(src_dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        entries.push((name, entry.path()));
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut stack = vec![CloneWork::Enter {
+        src_dir: root_src_dir.to_path_buf(),
+        dst_dir: root_dst_dir.to_path_buf(),
+        rel_prefix: root_rel_prefix.to_string(),
+        inside_git_dir: root_inside_git_dir,
+        depth: root_depth,
+    }];
 
-    for (name_os, src_path) in entries {
-        let Some(name) = name_os.to_str() else {
-            return Err(SnapshotError::InvalidState(format!(
-                "non-UTF-8 filename rejected fail-closed during staging: '{}'",
-                src_path.display()
-            )));
-        };
-        let rel = if rel_prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{rel_prefix}/{name}")
-        };
-        let dst_path = dst_dir.join(&name_os);
-
-        let meta = fs::symlink_metadata(&src_path)?;
-        let ftype = meta.file_type();
-
-        // Special handling for root `.git` AND nested submodule `.git` entries (`CRIT-M2-02`).
-        if !inside_git_dir && name.eq_ignore_ascii_case(".git") {
-            if ftype.is_file() {
-                isolate_git_worktree(&src_path, &dst_path, src_dir, ctx)?;
-                ctx.isolated_git_worktree = true;
-                continue;
-            } else if ftype.is_symlink() {
-                // Never propagate a `.git` symlink pointing outside the staging workspace.
-                return Err(SnapshotError::SymlinkEscape(src_path));
+    while let Some(work) = stack.pop() {
+        match work {
+            CloneWork::SetDirMode { dst_path, mode } => {
+                set_mode_if_unix(&dst_path, mode)?;
             }
-        }
+            CloneWork::Enter {
+                src_dir,
+                dst_dir,
+                rel_prefix,
+                inside_git_dir,
+                depth,
+            } => {
+                if depth > MAX_WALK_DEPTH {
+                    return Err(SnapshotError::LimitExceeded(format!(
+                        "staged workspace walk depth exceeded MAX_WALK_DEPTH ({MAX_WALK_DEPTH}) at '{}'",
+                        src_dir.display()
+                    )));
+                }
 
-        if ftype.is_symlink() {
-            if inside_git_dir {
-                ctx.omitted_symlink_paths.push(rel.clone());
-                ctx.omitted_secret_paths.push(rel);
-                continue;
+                let mut entries = Vec::new();
+                for entry in fs::read_dir(&src_dir)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    entries.push((name, entry.path()));
+                }
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+                let mut pending_subdirs: Vec<(CloneWork, CloneWork)> = Vec::new();
+
+                for (name_os, src_path) in entries {
+                    let Some(name) = name_os.to_str() else {
+                        return Err(SnapshotError::InvalidState(format!(
+                            "non-UTF-8 filename rejected fail-closed during staging: '{}'",
+                            src_path.display()
+                        )));
+                    };
+                    let rel = if rel_prefix.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{rel_prefix}/{name}")
+                    };
+                    let dst_path = dst_dir.join(&name_os);
+
+                    let meta = fs::symlink_metadata(&src_path)?;
+                    let ftype = meta.file_type();
+
+                    // Special handling for root `.git` AND nested submodule `.git` entries (`CRIT-M2-02`).
+                    if !inside_git_dir && name.eq_ignore_ascii_case(".git") {
+                        if ftype.is_file() {
+                            isolate_git_worktree(&src_path, &dst_path, &src_dir, ctx)?;
+                            ctx.isolated_git_worktree = true;
+                            continue;
+                        } else if ftype.is_symlink() {
+                            // Never propagate a `.git` symlink pointing outside the staging workspace.
+                            return Err(SnapshotError::SymlinkEscape(src_path));
+                        }
+                    }
+
+                    if ftype.is_symlink() {
+                        if inside_git_dir {
+                            ctx.omitted_symlink_paths.push(rel.clone());
+                            ctx.omitted_secret_paths.push(rel);
+                            continue;
+                        }
+                        handle_staged_symlink(&src_path, &dst_path, &rel, ctx)?;
+                        continue;
+                    }
+
+                    if ftype.is_dir() {
+                        count_staged_file(ctx)?;
+                        let child_inside_git = inside_git_dir || name.eq_ignore_ascii_case(".git");
+                        ensure_dir_private(&dst_path)?;
+                        let dir_mode = sanitized_mode(&meta, true) | 0o700;
+                        pending_subdirs.push((
+                            CloneWork::SetDirMode {
+                                dst_path: dst_path.clone(),
+                                mode: dir_mode,
+                            },
+                            CloneWork::Enter {
+                                src_dir: src_path,
+                                dst_dir: dst_path,
+                                rel_prefix: rel,
+                                inside_git_dir: child_inside_git,
+                                depth: depth + 1,
+                            },
+                        ));
+                        continue;
+                    }
+
+                    if !ftype.is_file() {
+                        return Err(SnapshotError::SpecialFile(src_path));
+                    }
+
+                    // Physically omit workspace secrets matching `deny_workspace_globs` (except `allow_workspace_globs`).
+                    if !inside_git_dir && ctx.secret_matcher.is_denied(&rel) {
+                        ctx.omitted_secret_paths.push(rel);
+                        continue;
+                    }
+
+                    count_staged_file(ctx)?;
+                    check_size_cap(&src_path, meta.len(), ctx.max_file_size_bytes)?;
+                    let mode = sanitized_mode(&meta, false);
+
+                    if ctx.redact_git_creds && is_git_config_rel_path(&rel) {
+                        write_redacted_git_config(&src_path, &dst_path, mode, ctx)?;
+                    } else {
+                        clone_regular_file(&src_path, &dst_path, mode, ctx)?;
+                    }
+                }
+
+                for (post_mode, enter) in pending_subdirs.into_iter().rev() {
+                    stack.push(post_mode);
+                    stack.push(enter);
+                }
             }
-            handle_staged_symlink(&src_path, &dst_path, &rel, ctx)?;
-            continue;
-        }
-
-        if ftype.is_dir() {
-            count_staged_file(ctx)?;
-            let child_inside_git = inside_git_dir || name.eq_ignore_ascii_case(".git");
-            ensure_dir_private(&dst_path)?;
-            clone_workspace_dir(&src_path, &dst_path, &rel, child_inside_git, depth + 1, ctx)?;
-            let dir_mode = sanitized_mode(&meta, true) | 0o700;
-            set_mode_if_unix(&dst_path, dir_mode)?;
-            continue;
-        }
-
-        if !ftype.is_file() {
-            return Err(SnapshotError::SpecialFile(src_path));
-        }
-
-        // Physically omit workspace secrets matching `deny_workspace_globs` (except `allow_workspace_globs`).
-        if !inside_git_dir && ctx.secret_matcher.is_denied(&rel) {
-            ctx.omitted_secret_paths.push(rel);
-            continue;
-        }
-
-        count_staged_file(ctx)?;
-        check_size_cap(&src_path, meta.len(), ctx.max_file_size_bytes)?;
-        let mode = sanitized_mode(&meta, false);
-
-        if ctx.redact_git_creds && is_git_config_rel_path(&rel) {
-            write_redacted_git_config(&src_path, &dst_path, mode, ctx)?;
-        } else {
-            clone_regular_file(&src_path, &dst_path, mode, ctx)?;
         }
     }
 
@@ -746,70 +801,83 @@ fn copy_allowlisted_git_dir_entries(
 }
 
 fn copy_git_metadata_tree(
-    src_dir: &Path,
-    dst_dir: &Path,
-    rel_prefix: &str,
-    depth: usize,
+    root_src_dir: &Path,
+    root_dst_dir: &Path,
+    root_rel_prefix: &str,
+    root_depth: usize,
     copied_rel: &mut BTreeSet<String>,
     ctx: &mut StagingContext<'_>,
 ) -> Result<(), SnapshotError> {
-    if depth > MAX_WALK_DEPTH {
-        return Err(SnapshotError::LimitExceeded(format!(
-            "git metadata walk depth exceeded MAX_WALK_DEPTH ({MAX_WALK_DEPTH}) at '{}'",
-            src_dir.display()
-        )));
-    }
+    let mut stack = vec![(
+        root_src_dir.to_path_buf(),
+        root_dst_dir.to_path_buf(),
+        root_rel_prefix.to_string(),
+        root_depth,
+    )];
 
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(src_dir)? {
-        let entry = entry?;
-        entries.push((entry.file_name(), entry.path()));
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (name_os, src_path) in entries {
-        let Some(name) = name_os.to_str() else {
-            return Err(SnapshotError::InvalidState(format!(
-                "non-UTF-8 filename rejected fail-closed in git metadata: '{}'",
-                src_path.display()
+    while let Some((src_dir, dst_dir, rel_prefix, depth)) = stack.pop() {
+        if depth > MAX_WALK_DEPTH {
+            return Err(SnapshotError::LimitExceeded(format!(
+                "git metadata walk depth exceeded MAX_WALK_DEPTH ({MAX_WALK_DEPTH}) at '{}'",
+                src_dir.display()
             )));
-        };
-        let rel = if rel_prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{rel_prefix}/{name}")
-        };
-        let dst_path = dst_dir.join(&name_os);
-
-        let meta = fs::symlink_metadata(&src_path)?;
-        if meta.file_type().is_symlink() {
-            continue;
         }
-        if meta.is_dir() {
+
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&src_dir)? {
+            let entry = entry?;
+            entries.push((entry.file_name(), entry.path()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut subdirs = Vec::new();
+        for (name_os, src_path) in entries {
+            let Some(name) = name_os.to_str() else {
+                return Err(SnapshotError::InvalidState(format!(
+                    "non-UTF-8 filename rejected fail-closed in git metadata: '{}'",
+                    src_path.display()
+                )));
+            };
+            let rel = if rel_prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let dst_path = dst_dir.join(&name_os);
+
+            let meta = fs::symlink_metadata(&src_path)?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                count_staged_file(ctx)?;
+                ensure_dir_private(&dst_path)?;
+                subdirs.push((src_path, dst_path, rel, depth + 1));
+                continue;
+            }
+            if !meta.is_file() {
+                return Err(SnapshotError::SpecialFile(src_path));
+            }
+            let git_rel = format!(".git/{rel}");
+            if ctx.secret_matcher.is_denied(&git_rel) {
+                ctx.omitted_secret_paths.push(git_rel);
+                continue;
+            }
+            if !copied_rel.insert(rel.clone()) {
+                continue;
+            }
+
             count_staged_file(ctx)?;
-            ensure_dir_private(&dst_path)?;
-            copy_git_metadata_tree(&src_path, &dst_path, &rel, depth + 1, copied_rel, ctx)?;
-            continue;
+            check_size_cap(&src_path, meta.len(), ctx.max_file_size_bytes)?;
+            let mode = sanitized_mode(&meta, false);
+            if ctx.redact_git_creds && is_git_config_rel_path(&git_rel) {
+                write_redacted_git_config(&src_path, &dst_path, mode, ctx)?;
+            } else {
+                clone_regular_file(&src_path, &dst_path, mode, ctx)?;
+            }
         }
-        if !meta.is_file() {
-            return Err(SnapshotError::SpecialFile(src_path));
-        }
-        let git_rel = format!(".git/{rel}");
-        if ctx.secret_matcher.is_denied(&git_rel) {
-            ctx.omitted_secret_paths.push(git_rel);
-            continue;
-        }
-        if !copied_rel.insert(rel.clone()) {
-            continue;
-        }
-
-        count_staged_file(ctx)?;
-        check_size_cap(&src_path, meta.len(), ctx.max_file_size_bytes)?;
-        let mode = sanitized_mode(&meta, false);
-        if ctx.redact_git_creds && is_git_config_rel_path(&git_rel) {
-            write_redacted_git_config(&src_path, &dst_path, mode, ctx)?;
-        } else {
-            clone_regular_file(&src_path, &dst_path, mode, ctx)?;
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
         }
     }
     Ok(())

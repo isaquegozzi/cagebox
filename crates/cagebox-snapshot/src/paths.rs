@@ -819,57 +819,77 @@ fn remove_dir_contents_fd_unix(dir_fd: OwnedUnixFd, depth: usize) -> Result<(), 
 }
 
 #[cfg(not(unix))]
-fn remove_dir_all_force_non_unix(path: &Path, depth: usize) -> Result<(), SnapshotError> {
-    if depth > MAX_WALK_DEPTH {
-        return Err(SnapshotError::LimitExceeded(format!(
-            "directory removal depth exceeded MAX_WALK_DEPTH ({MAX_WALK_DEPTH})"
-        )));
+fn remove_dir_all_force_non_unix(root: &Path, start_depth: usize) -> Result<(), SnapshotError> {
+    enum RmWork {
+        Visit(PathBuf, usize),
+        RemoveDir(PathBuf),
     }
 
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(SnapshotError::Io(e)),
-    };
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        };
-
-        let attrs = meta.file_attributes();
-        if meta.file_type().is_symlink() || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                fs::remove_dir(path)?;
-            } else {
-                fs::remove_file(path)?;
+    let mut stack = vec![RmWork::Visit(root.to_path_buf(), start_depth)];
+    while let Some(work) = stack.pop() {
+        match work {
+            RmWork::RemoveDir(dir) => {
+                fs::remove_dir(&dir)?;
             }
-            return Ok(());
+            RmWork::Visit(path, depth) => {
+                if depth > MAX_WALK_DEPTH {
+                    return Err(SnapshotError::LimitExceeded(format!(
+                        "directory removal depth exceeded MAX_WALK_DEPTH ({MAX_WALK_DEPTH})"
+                    )));
+                }
+
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(SnapshotError::Io(e)),
+                };
+
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    use windows_sys::Win32::Storage::FileSystem::{
+                        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+                    };
+
+                    let attrs = meta.file_attributes();
+                    if meta.file_type().is_symlink() || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    {
+                        if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                            fs::remove_dir(&path)?;
+                        } else {
+                            fs::remove_file(&path)?;
+                        }
+                        continue;
+                    }
+                }
+
+                #[cfg(not(windows))]
+                {
+                    if meta.file_type().is_symlink() {
+                        fs::remove_file(&path)?;
+                        continue;
+                    }
+                }
+
+                if !meta.is_dir() {
+                    make_owner_writable_non_unix(&path, &meta)?;
+                    fs::remove_file(&path)?;
+                    continue;
+                }
+
+                make_owner_writable_non_unix(&path, &meta)?;
+                let mut children = Vec::new();
+                for entry in fs::read_dir(&path)? {
+                    let entry = entry?;
+                    children.push(entry.path());
+                }
+                stack.push(RmWork::RemoveDir(path));
+                for child in children.into_iter().rev() {
+                    stack.push(RmWork::Visit(child, depth + 1));
+                }
+            }
         }
     }
-
-    #[cfg(not(windows))]
-    {
-        if meta.file_type().is_symlink() {
-            fs::remove_file(path)?;
-            return Ok(());
-        }
-    }
-
-    if !meta.is_dir() {
-        make_owner_writable_non_unix(path, &meta)?;
-        fs::remove_file(path)?;
-        return Ok(());
-    }
-
-    make_owner_writable_non_unix(path, &meta)?;
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        remove_dir_all_force_non_unix(&entry.path(), depth + 1)?;
-    }
-    fs::remove_dir(path)?;
     Ok(())
 }
 

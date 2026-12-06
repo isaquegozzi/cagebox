@@ -223,180 +223,234 @@ pub fn take_snapshot(
 
 #[allow(clippy::too_many_arguments)]
 fn walk_snapshot_dir(
-    dir: &Path,
-    rel_prefix: &str,
+    root_dir: &Path,
+    root_rel_prefix: &str,
     cas: &CasStore,
     excludes: &SnapshotExcludeMatcher,
     max_files: usize,
     max_file_size_bytes: u64,
-    inside_excluded_dir: bool,
-    depth: usize,
+    root_inside_excluded_dir: bool,
+    root_depth: usize,
     files_seen: &mut usize,
     entries: &mut BTreeMap<String, ManifestEntry>,
 ) -> Result<(), SnapshotError> {
-    if depth > MAX_WALK_DEPTH {
-        return Err(SnapshotError::LimitExceeded(format!(
-            "snapshot walk depth exceeded MAX_WALK_DEPTH ({MAX_WALK_DEPTH}) at '{}'",
-            dir.display()
-        )));
+    struct WalkFrame {
+        dir: PathBuf,
+        rel_prefix: String,
+        inside_excluded_dir: bool,
+        depth: usize,
     }
 
-    let mut raw_children = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let Some(name) = entry.file_name().to_str().map(String::from) else {
-            return Err(SnapshotError::InvalidState(format!(
-                "non-UTF-8 filename rejected fail-closed in snapshot walk: '{}'",
-                path.display()
+    let mut stack = vec![WalkFrame {
+        dir: root_dir.to_path_buf(),
+        rel_prefix: root_rel_prefix.to_string(),
+        inside_excluded_dir: root_inside_excluded_dir,
+        depth: root_depth,
+    }];
+
+    while let Some(frame) = stack.pop() {
+        let dir = &frame.dir;
+        let rel_prefix = frame.rel_prefix.as_str();
+        let inside_excluded_dir = frame.inside_excluded_dir;
+        let depth = frame.depth;
+
+        if depth > MAX_WALK_DEPTH {
+            return Err(SnapshotError::LimitExceeded(format!(
+                "snapshot walk depth exceeded MAX_WALK_DEPTH ({MAX_WALK_DEPTH}) at '{}'",
+                dir.display()
             )));
-        };
-        raw_children.push((name, path));
-    }
-    raw_children.sort_by(|a, b| a.0.cmp(&b.0));
-
-    // Pre-validate `symlink_metadata` for EVERY child before opening any SQLite database so a
-    // FIFO/socket/device companion (e.g. `app.db-journal`) is rejected immediately (`HIGH-M2-01`).
-    let mut children = Vec::with_capacity(raw_children.len());
-    for (name, path) in raw_children {
-        let meta = fs::symlink_metadata(&path)?;
-        let ftype = meta.file_type();
-        if !ftype.is_file() && !ftype.is_dir() && !ftype.is_symlink() {
-            return Err(SnapshotError::SpecialFile(path));
         }
-        children.push((name, path, meta));
-    }
 
-    // Process non-companion files first so we know which SQLite databases were successfully
-    // captured via Online Backup API (their WAL/SHM/journal companions are folded into the backup).
-    let mut deferred_companions: Vec<(String, PathBuf, String)> = Vec::new();
-    let mut backed_up_sqlite_bases: BTreeSet<String> = BTreeSet::new();
-    let mut all_sqlite_bases: BTreeSet<String> = BTreeSet::new();
-
-    for (name, path, meta) in children {
-        let rel = if rel_prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{rel_prefix}/{name}")
-        };
-        let ftype = meta.file_type();
-
-        if ftype.is_symlink() {
-            let protected = is_pycache_path(&rel) || is_protected_sqlite_rel_path(&rel);
-            if !protected && (inside_excluded_dir || excludes.should_exclude_file(&rel)) {
-                increment_files_seen(files_seen, max_files)?;
-                continue;
-            }
-            increment_files_seen(files_seen, max_files)?;
-            let raw_target = fs::read_link(&path)?;
-            let Some(target) = raw_target.to_str().map(String::from) else {
+        let mut raw_children = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(String::from) else {
                 return Err(SnapshotError::InvalidState(format!(
-                    "non-UTF-8 symlink target rejected fail-closed at '{}'",
+                    "non-UTF-8 filename rejected fail-closed in snapshot walk: '{}'",
                     path.display()
                 )));
             };
-            entries.insert(
-                rel,
-                ManifestEntry {
-                    kind: EntryKind::Symlink,
-                    blake3: None,
-                    size: 0,
-                    mode: sanitized_mode(&meta, false),
-                    symlink_target: Some(target),
-                    is_sqlite: false,
-                    sqlite_companions: Vec::new(),
-                },
-            );
-            continue;
+            raw_children.push((name, path));
+        }
+        raw_children.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Pre-validate `symlink_metadata` for EVERY child before opening any SQLite database so a
+        // FIFO/socket/device companion (e.g. `app.db-journal`) is rejected immediately (`HIGH-M2-01`).
+        let mut children = Vec::with_capacity(raw_children.len());
+        for (name, path) in raw_children {
+            let meta = fs::symlink_metadata(&path)?;
+            let ftype = meta.file_type();
+            if !ftype.is_file() && !ftype.is_dir() && !ftype.is_symlink() {
+                return Err(SnapshotError::SpecialFile(path));
+            }
+            children.push((name, path, meta));
         }
 
-        if ftype.is_dir() {
-            // Count every directory against `max_files` to prevent empty-directory DoS (`HIGH-M2-05`).
-            increment_files_seen(files_seen, max_files)?;
-            // Security invariant (`HIGH-M2-05`): NEVER prune `__pycache__`, and always descend into
-            // excluded directories (`target/`, `node_modules/`, `.venv/`) in scan mode so nested
-            // `*.db` / `*.sqlite*` / magic-byte SQLite DBs and `__pycache__/**` are never invisible!
-            let child_excluded = if is_pycache_path(&rel) {
-                false
+        // Process non-companion files first so we know which SQLite databases were successfully
+        // captured via Online Backup API (their WAL/SHM/journal companions are folded into the backup).
+        let mut deferred_companions: Vec<(String, PathBuf, String)> = Vec::new();
+        let mut backed_up_sqlite_bases: BTreeSet<String> = BTreeSet::new();
+        let mut all_sqlite_bases: BTreeSet<String> = BTreeSet::new();
+        let mut child_dirs: Vec<WalkFrame> = Vec::new();
+
+        for (name, path, meta) in children {
+            let rel = if rel_prefix.is_empty() {
+                name.clone()
             } else {
-                inside_excluded_dir || excludes.should_exclude_dir(&rel)
+                format!("{rel_prefix}/{name}")
             };
-            if !child_excluded {
+            let ftype = meta.file_type();
+
+            if ftype.is_symlink() {
+                let protected = is_pycache_path(&rel) || is_protected_sqlite_rel_path(&rel);
+                if !protected && (inside_excluded_dir || excludes.should_exclude_file(&rel)) {
+                    increment_files_seen(files_seen, max_files)?;
+                    continue;
+                }
+                increment_files_seen(files_seen, max_files)?;
+                let raw_target = fs::read_link(&path)?;
+                let Some(target) = raw_target.to_str().map(String::from) else {
+                    return Err(SnapshotError::InvalidState(format!(
+                        "non-UTF-8 symlink target rejected fail-closed at '{}'",
+                        path.display()
+                    )));
+                };
                 entries.insert(
-                    rel.clone(),
+                    rel,
                     ManifestEntry {
-                        kind: EntryKind::Dir,
+                        kind: EntryKind::Symlink,
                         blake3: None,
                         size: 0,
-                        mode: sanitized_mode(&meta, true),
+                        mode: sanitized_mode(&meta, false),
+                        symlink_target: Some(target),
+                        is_sqlite: false,
+                        sqlite_companions: Vec::new(),
+                    },
+                );
+                continue;
+            }
+
+            if ftype.is_dir() {
+                // Count every directory against `max_files` to prevent empty-directory DoS (`HIGH-M2-05`).
+                increment_files_seen(files_seen, max_files)?;
+                // Security invariant (`HIGH-M2-05`): NEVER prune `__pycache__`, and always descend into
+                // excluded directories (`target/`, `node_modules/`, `.venv/`) in scan mode so nested
+                // `*.db` / `*.sqlite*` / magic-byte SQLite DBs and `__pycache__/**` are never invisible!
+                let child_excluded = if is_pycache_path(&rel) {
+                    false
+                } else {
+                    inside_excluded_dir || excludes.should_exclude_dir(&rel)
+                };
+                if !child_excluded {
+                    entries.insert(
+                        rel.clone(),
+                        ManifestEntry {
+                            kind: EntryKind::Dir,
+                            blake3: None,
+                            size: 0,
+                            mode: sanitized_mode(&meta, true),
+                            symlink_target: None,
+                            is_sqlite: false,
+                            sqlite_companions: Vec::new(),
+                        },
+                    );
+                }
+                child_dirs.push(WalkFrame {
+                    dir: path,
+                    rel_prefix: rel,
+                    inside_excluded_dir: child_excluded,
+                    depth: depth + 1,
+                });
+                continue;
+            }
+
+            if is_sqlite_companion_name(&name) {
+                deferred_companions.push((name, path, rel));
+                continue;
+            }
+
+            increment_files_seen(files_seen, max_files)?;
+            let by_ext_sqlite = is_protected_sqlite_rel_path(&rel);
+            let excluded_by_glob = if is_pycache_path(&rel) || by_ext_sqlite {
+                false
+            } else {
+                inside_excluded_dir || excludes.should_exclude_file(&rel)
+            };
+
+            let is_sqlite = if by_ext_sqlite {
+                true
+            } else if excluded_by_glob {
+                // Even under `exclude_globs`, inspect magic bytes so extensionless SQLite DBs are
+                // never skipped (`HIGH-M2-05`).
+                if !has_sqlite_magic(&path)? {
+                    continue;
+                }
+                true
+            } else {
+                is_sqlite_file(&path)?
+            };
+
+            let mode = sanitized_mode(&meta, false);
+            if is_sqlite {
+                let companions = detect_sqlite_companions(&path)?;
+                let stored = cas.put_sqlite_file(&path, max_file_size_bytes)?;
+                all_sqlite_bases.insert(rel.clone());
+                if stored.used_sqlite_backup {
+                    backed_up_sqlite_bases.insert(rel.clone());
+                }
+                entries.insert(
+                    rel,
+                    ManifestEntry {
+                        kind: EntryKind::File,
+                        blake3: Some(stored.blake3),
+                        size: stored.size,
+                        mode,
+                        symlink_target: None,
+                        is_sqlite: true,
+                        sqlite_companions: companions,
+                    },
+                );
+            } else {
+                let stored = cas.put_file(&path, max_file_size_bytes)?;
+                entries.insert(
+                    rel,
+                    ManifestEntry {
+                        kind: EntryKind::File,
+                        blake3: Some(stored.blake3),
+                        size: stored.size,
+                        mode,
                         symlink_target: None,
                         is_sqlite: false,
                         sqlite_companions: Vec::new(),
                     },
                 );
             }
-            walk_snapshot_dir(
-                &path,
-                &rel,
-                cas,
-                excludes,
-                max_files,
-                max_file_size_bytes,
-                child_excluded,
-                depth + 1,
-                files_seen,
-                entries,
-            )?;
-            continue;
         }
 
-        if is_sqlite_companion_name(&name) {
-            deferred_companions.push((name, path, rel));
-            continue;
-        }
-
-        increment_files_seen(files_seen, max_files)?;
-        let by_ext_sqlite = is_protected_sqlite_rel_path(&rel);
-        let excluded_by_glob = if is_pycache_path(&rel) || by_ext_sqlite {
-            false
-        } else {
-            inside_excluded_dir || excludes.should_exclude_file(&rel)
-        };
-
-        let is_sqlite = if by_ext_sqlite {
-            true
-        } else if excluded_by_glob {
-            // Even under `exclude_globs`, inspect magic bytes so extensionless SQLite DBs are
-            // never skipped (`HIGH-M2-05`).
-            if !has_sqlite_magic(&path)? {
+        for (_name, path, rel) in deferred_companions {
+            let base_rel = strip_sqlite_companion_suffix(&rel);
+            if let Some(base) = base_rel
+                && backed_up_sqlite_bases.contains(base)
+            {
+                // Already folded cleanly into the WAL-free Online Backup image of `base`.
                 continue;
             }
-            true
-        } else {
-            is_sqlite_file(&path)?
-        };
-
-        let mode = sanitized_mode(&meta, false);
-        if is_sqlite {
-            let companions = detect_sqlite_companions(&path)?;
-            let stored = cas.put_sqlite_file(&path, max_file_size_bytes)?;
-            all_sqlite_bases.insert(rel.clone());
-            if stored.used_sqlite_backup {
-                backed_up_sqlite_bases.insert(rel.clone());
+            let protected = is_pycache_path(&rel)
+                || is_protected_sqlite_rel_path(&rel)
+                || base_rel.is_some_and(|b| all_sqlite_bases.contains(b));
+            if !protected && (inside_excluded_dir || excludes.should_exclude_file(&rel)) {
+                increment_files_seen(files_seen, max_files)?;
+                continue;
             }
-            entries.insert(
-                rel,
-                ManifestEntry {
-                    kind: EntryKind::File,
-                    blake3: Some(stored.blake3),
-                    size: stored.size,
-                    mode,
-                    symlink_target: None,
-                    is_sqlite: true,
-                    sqlite_companions: companions,
-                },
-            );
-        } else {
+            increment_files_seen(files_seen, max_files)?;
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                return Err(SnapshotError::SymlinkEscape(path));
+            }
+            if !meta.file_type().is_file() {
+                return Err(SnapshotError::SpecialFile(path));
+            }
             let stored = cas.put_file(&path, max_file_size_bytes)?;
             entries.insert(
                 rel,
@@ -404,51 +458,17 @@ fn walk_snapshot_dir(
                     kind: EntryKind::File,
                     blake3: Some(stored.blake3),
                     size: stored.size,
-                    mode,
+                    mode: sanitized_mode(&meta, false),
                     symlink_target: None,
                     is_sqlite: false,
                     sqlite_companions: Vec::new(),
                 },
             );
         }
-    }
 
-    for (_name, path, rel) in deferred_companions {
-        let base_rel = strip_sqlite_companion_suffix(&rel);
-        if let Some(base) = base_rel
-            && backed_up_sqlite_bases.contains(base)
-        {
-            // Already folded cleanly into the WAL-free Online Backup image of `base`.
-            continue;
+        for sub in child_dirs.into_iter().rev() {
+            stack.push(sub);
         }
-        let protected = is_pycache_path(&rel)
-            || is_protected_sqlite_rel_path(&rel)
-            || base_rel.is_some_and(|b| all_sqlite_bases.contains(b));
-        if !protected && (inside_excluded_dir || excludes.should_exclude_file(&rel)) {
-            increment_files_seen(files_seen, max_files)?;
-            continue;
-        }
-        increment_files_seen(files_seen, max_files)?;
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            return Err(SnapshotError::SymlinkEscape(path));
-        }
-        if !meta.file_type().is_file() {
-            return Err(SnapshotError::SpecialFile(path));
-        }
-        let stored = cas.put_file(&path, max_file_size_bytes)?;
-        entries.insert(
-            rel,
-            ManifestEntry {
-                kind: EntryKind::File,
-                blake3: Some(stored.blake3),
-                size: stored.size,
-                mode: sanitized_mode(&meta, false),
-                symlink_target: None,
-                is_sqlite: false,
-                sqlite_companions: Vec::new(),
-            },
-        );
     }
 
     Ok(())
