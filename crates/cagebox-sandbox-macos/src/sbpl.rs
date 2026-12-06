@@ -909,14 +909,25 @@ pub fn compile_sbpl_profile_with_options(
     }
     sbpl.push('\n');
 
-    // 5. Hard denies & APFS firmlink defenses (MUST be emitted AFTER all allows — last-match wins!)
+    // 5. Hard denies & APFS firmlink defenses (MUST be emitted AFTER all allows — last-match wins,
+    //    and explicitly deny at all operation specificities: file*, file-read*, file-read-data,
+    //    file-write*, file-write-data so Seatbelt specificity can never let an earlier allow win!)
     sbpl.push_str(";; 5. Hard denies and APFS firmlink defenses (last-match wins)\n");
-    let _ = writeln!(sbpl, "(deny file* (subpath \"{APFS_DATA_VOLUME_PREFIX}\"))");
+    let _ = writeln!(
+        sbpl,
+        "(deny file* file-read* file-read-data file-write* file-write-data (subpath \"{APFS_DATA_VOLUME_PREFIX}\"))"
+    );
     for denied in &hard_deny_entries {
-        let _ = writeln!(sbpl, "(deny file* (subpath \"{denied}\"))");
+        let _ = writeln!(
+            sbpl,
+            "(deny file* file-read* file-read-data file-write* file-write-data (subpath \"{denied}\"))"
+        );
     }
     for denied_state in &state_deny_entries {
-        let _ = writeln!(sbpl, "(deny file* (subpath \"{denied_state}\"))");
+        let _ = writeln!(
+            sbpl,
+            "(deny file* file-read* file-read-data file-write* file-write-data (subpath \"{denied_state}\"))"
+        );
     }
 
     // Live-mode workspace secret regex denies + custom deny_workspace_globs + safe template exceptions
@@ -957,31 +968,50 @@ pub fn compile_sbpl_profile_with_options(
             deny_suffixes.insert(translated);
         }
 
+        // Expand `(/.+)?/` into explicit direct-child (`^<root>/...$`) AND nested (`^<root>/.+/...$`)
+        // rules so XNU's Seatbelt NFA regex engine matches root-level AND nested secrets reliably.
+        let mut expanded_patterns: BTreeSet<String> = BTreeSet::new();
         for root_re in &regex_roots {
             for suffix in &deny_suffixes {
-                let pat = format!("^{root_re}{suffix}$");
-                let tok = format_sbpl_regex_token(&pat)?;
-                let _ = writeln!(sbpl, "(deny file* (regex {tok}))");
+                if let Some(rest) = suffix.strip_prefix("(/.+)?/") {
+                    expanded_patterns.insert(format!("^{root_re}/{rest}$"));
+                    expanded_patterns.insert(format!("^{root_re}/.+/({rest})$"));
+                } else {
+                    expanded_patterns.insert(format!("^{root_re}{suffix}$"));
+                }
             }
+        }
+        for pat in &expanded_patterns {
+            let tok = format_sbpl_regex_token(pat)?;
+            let _ = writeln!(
+                sbpl,
+                "(deny file* file-read* file-read-data file-write* file-write-data (regex {tok}))"
+            );
         }
 
         // Safe template exceptions (read-only) strictly on the canonical workspace (NEVER under
-        // /System/Volumes/Data), emitted AFTER all secret denies so last-match-wins applies.
+        // /System/Volumes/Data), emitted AFTER all secret denies at `file-read-data` specificity.
         let mut emitted_exceptions: BTreeSet<String> = BTreeSet::new();
         for glob in &spec.policy.filesystem.allow_workspace_globs {
             if let Some(exc) = parse_safe_workspace_exception(glob)? {
-                let pat = match exc {
+                let pats: Vec<String> = match exc {
                     SafeWorkspaceException::RootRelative(rel) => {
                         let rel_re = case_insensitive_ere_literal(&rel);
-                        format!("^{ws_re}/{rel_re}$")
+                        vec![format!("^{ws_re}/{rel_re}$")]
                     }
                     SafeWorkspaceException::RecursiveFilename(name) => {
                         let name_re = case_insensitive_ere_literal(&name);
-                        format!("^{ws_re}(/.+)?/{name_re}$")
+                        vec![
+                            format!("^{ws_re}/{name_re}$"),
+                            format!("^{ws_re}/.+/{name_re}$"),
+                        ]
                     }
                 };
-                let tok = format_sbpl_regex_token(&pat)?;
-                emitted_exceptions.insert(format!("(allow file-read* (regex {tok}))"));
+                for pat in pats {
+                    let tok = format_sbpl_regex_token(&pat)?;
+                    emitted_exceptions
+                        .insert(format!("(allow file-read* file-read-data (regex {tok}))"));
+                }
             }
         }
         for rule in emitted_exceptions {
@@ -1066,6 +1096,7 @@ pub fn compile_sbpl_profile_with_options(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn canonicalize_maps_var_tmp_etc_and_preserves_siblings() {
         assert_eq!(
@@ -1161,6 +1192,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn validates_macos_developer_dir_strictly() {
         assert!(is_valid_macos_developer_dir(Path::new(
