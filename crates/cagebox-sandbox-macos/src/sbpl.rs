@@ -364,7 +364,7 @@ fn prepare_pty_slave_path(slave: &Path) -> Result<(PathBuf, String), MacosSandbo
 /// Validates whether a resolved path is an allowed Apple developer toolchain directory
 /// (`CRIT-04`): strictly `/Applications/Xcode*.app/Contents/Developer` or
 /// `/Library/Developer/CommandLineTools` — NEVER `/Applications` as a whole.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) fn is_valid_macos_developer_dir(canonical: &Path) -> bool {
     if canonical == Path::new("/Library/Developer/CommandLineTools") {
         return true;
