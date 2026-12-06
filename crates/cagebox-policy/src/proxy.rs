@@ -1095,7 +1095,10 @@ fn send_http_error(stream: &mut TcpStream, code: u16, phrase: &str, body: &str) 
         body.len() + 1
     );
     stream.write_all(resp.as_bytes())?;
-    stream.flush()
+    stream.flush()?;
+    // Half-close write side cleanly so Winsock/TCP delivers the response before socket close.
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(())
 }
 
 fn status_phrase(code: u16) -> &'static str {

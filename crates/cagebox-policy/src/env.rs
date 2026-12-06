@@ -310,7 +310,6 @@ impl EnvSanitizer {
         if policy.workspace.agent_state_mode == AgentStateMode::EphemeralOverlay
             && let Some(agent_home) = agent_home_dir
         {
-            let agent_home_str = agent_home.to_string_lossy();
             for (env_key, template) in &policy.agent_state.env_redirect {
                 let upper = env_key.to_ascii_uppercase();
                 if !ALLOWED_AGENT_ENV_REDIRECTS.contains(&upper.as_str()) {
@@ -318,7 +317,18 @@ impl EnvSanitizer {
                         "env_redirect key '{env_key}' is forbidden"
                     )));
                 }
-                let resolved = template.replace("$CAGEBOX_AGENT_HOME", &agent_home_str);
+                let resolved = if let Some(rel) = template.strip_prefix("$CAGEBOX_AGENT_HOME/") {
+                    let mut p = agent_home.to_path_buf();
+                    for seg in rel.split('/') {
+                        if !seg.is_empty() {
+                            p.push(seg);
+                        }
+                    }
+                    p.to_string_lossy().into_owned()
+                } else {
+                    let agent_home_str = agent_home.to_string_lossy();
+                    template.replace("$CAGEBOX_AGENT_HOME", &agent_home_str)
+                };
                 vars.insert(env_key.clone(), resolved);
             }
         }

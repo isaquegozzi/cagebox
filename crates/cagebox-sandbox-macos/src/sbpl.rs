@@ -54,20 +54,20 @@ pub fn escape_sbpl_string(s: &str) -> Result<String, MacosSandboxError> {
     Ok(out)
 }
 
-/// Validates and escapes a literal path prefix for safe inclusion inside an SBPL `#"..."`
-/// POSIX Extended Regular Expression (ERE) literal.
+/// Validates and escapes a literal path prefix for safe inclusion inside an SBPL POSIX Extended
+/// Regular Expression (ERE).
 ///
-/// Escapes all POSIX ERE metacharacters (`. ^ $ * + ? ( ) [ ] { } | \`) as well as `"` (`\"`)
-/// so malicious directory names like `repo[a-z].*+` or `repo") (allow default) (` can neither
-/// over-match sibling paths nor break out of the `#"..."` token (`EXP-011`).
+/// Escapes all POSIX ERE metacharacters (`. ^ $ * + ? ( ) [ ] { } | \`) so malicious directory
+/// names like `repo[a-z].*+` or `repo") (allow default) (` can never over-match sibling paths.
+/// Note: double-quote (`"`) quoting for SBPL is handled by `format_sbpl_regex_token` because
+/// Apple TinyScheme's verbatim `#"..."` regex literal does NOT unescape `\"`!
 pub fn escape_sbpl_regex_literal(s: &str) -> Result<String, MacosSandboxError> {
     validate_no_sbpl_control_or_root(s)?;
 
     let mut out = String::with_capacity(s.len() + 16);
     for ch in s.chars() {
         match ch {
-            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
-            | '"' => {
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {
                 out.push('\\');
                 out.push(ch);
             }
@@ -75,6 +75,21 @@ pub fn escape_sbpl_regex_literal(s: &str) -> Result<String, MacosSandboxError> {
         }
     }
     Ok(out)
+}
+
+/// Formats an already-validated POSIX ERE pattern as a valid Apple SBPL `(regex ...)` argument.
+///
+/// Uses clean verbatim `#"..."` when the pattern contains no `"`. When the pattern DOES contain
+/// `"` (e.g. hostile directory name `repo") (allow default) (` in `EXP-011`), Apple TinyScheme's
+/// verbatim `#"..."` cannot escape `\"`, so we emit a standard Scheme double-quoted string `"..."`
+/// with every `\` and `"` properly escaped (`\\` / `\"`).
+fn format_sbpl_regex_token(ere_pattern: &str) -> Result<String, MacosSandboxError> {
+    if !ere_pattern.contains('"') {
+        Ok(format!("#\"{ere_pattern}\""))
+    } else {
+        let escaped = escape_sbpl_string(ere_pattern)?;
+        Ok(format!("\"{escaped}\""))
+    }
 }
 
 fn validate_no_sbpl_control_or_root(s: &str) -> Result<(), MacosSandboxError> {
@@ -778,25 +793,30 @@ pub fn compile_sbpl_profile_with_options(
     sbpl.push_str("(version 1)\n");
     sbpl.push_str("(deny default)\n\n");
 
-    // 2. Basic process & system ops
+    // 2. Basic process & system ops (macOS 15 Sequoia dyld/libSystem prerequisites)
     sbpl.push_str(";; 2. Basic process, signal, and metadata operations\n");
-    sbpl.push_str("(allow process-exec)\n");
+    sbpl.push_str("(allow process-exec*)\n");
     sbpl.push_str("(allow process-fork)\n");
     sbpl.push_str("(allow sysctl-read)\n");
     sbpl.push_str("(allow file-read-metadata)\n");
+    sbpl.push_str("(allow file-map-executable)\n");
     sbpl.push_str("(deny signal (target others))\n");
     sbpl.push_str("(allow signal (target self))\n");
     sbpl.push_str("(allow signal (target same-sandbox))\n");
-    sbpl.push_str("(allow process-info-pidinfo (target self))\n");
-    sbpl.push_str("(allow process-info-pidinfo (target same-sandbox))\n\n");
+    sbpl.push_str("(allow process-info* (target self))\n");
+    sbpl.push_str("(allow process-info* (target same-sandbox))\n");
+    sbpl.push_str(
+        "(allow ipc-posix-shm-read-data (ipc-posix-name \"apple.shm.notification_center\"))\n\n",
+    );
 
     // 3. System RO paths (NEVER root /System — would expose /System/Volumes/Data firmlink!)
     sbpl.push_str(";; 3. Minimal system read-only paths and /dev devices\n");
     sbpl.push_str(
         "(allow file-read*\n  \
+         (literal \"/\")\n  \
          (subpath \"/System/Library\")\n  \
          (subpath \"/System/Cryptexes\")\n  \
-         (subpath \"/System/Volumes/Preboot/Cryptexes\")\n  \
+         (subpath \"/System/Volumes/Preboot\")\n  \
          (subpath \"/usr/lib\")\n  \
          (subpath \"/usr/bin\")\n  \
          (subpath \"/usr/sbin\")\n  \
@@ -815,28 +835,11 @@ pub fn compile_sbpl_profile_with_options(
          (literal \"/private/etc/localtime\")\n  \
          (subpath \"/private/var/db/timezone\")\n  \
          (subpath \"/private/var/db/dyld\")\n  \
+         (subpath \"/private/var/select\")\n  \
          (literal \"/private/var/db/xcode_select_link\"))\n",
-    );
-    sbpl.push_str(
-        "(allow file-map-executable\n  \
-         (subpath \"/System/Library\")\n  \
-         (subpath \"/System/Cryptexes\")\n  \
-         (subpath \"/System/Volumes/Preboot/Cryptexes\")\n  \
-         (subpath \"/usr/lib\")\n  \
-         (subpath \"/usr/bin\")\n  \
-         (subpath \"/usr/sbin\")\n  \
-         (subpath \"/bin\")\n  \
-         (subpath \"/sbin\")\n  \
-         (subpath \"/Library/Frameworks\")\n  \
-         (subpath \"/Library/Apple\")\n  \
-         (subpath \"/Library/Developer\")\n  \
-         (subpath \"/opt/homebrew\")\n  \
-         (subpath \"/usr/local\")\n  \
-         (subpath \"/private/var/db/dyld\"))\n",
     );
     if let Some(ref dev_dir) = extra_dev_dir_escaped {
         let _ = writeln!(sbpl, "(allow file-read* (subpath \"{dev_dir}\"))");
-        let _ = writeln!(sbpl, "(allow file-map-executable (subpath \"{dev_dir}\"))");
     }
     sbpl.push_str(
         "(allow file-read* file-write*\n  \
@@ -946,7 +949,9 @@ pub fn compile_sbpl_profile_with_options(
 
         for root_re in &regex_roots {
             for suffix in &deny_suffixes {
-                let _ = writeln!(sbpl, "(deny file* (regex #\"^{root_re}{suffix}$\"))");
+                let pat = format!("^{root_re}{suffix}$");
+                let tok = format_sbpl_regex_token(&pat)?;
+                let _ = writeln!(sbpl, "(deny file* (regex {tok}))");
             }
         }
 
@@ -955,17 +960,18 @@ pub fn compile_sbpl_profile_with_options(
         let mut emitted_exceptions: BTreeSet<String> = BTreeSet::new();
         for glob in &spec.policy.filesystem.allow_workspace_globs {
             if let Some(exc) = parse_safe_workspace_exception(glob)? {
-                let rule = match exc {
+                let pat = match exc {
                     SafeWorkspaceException::RootRelative(rel) => {
                         let rel_re = case_insensitive_ere_literal(&rel);
-                        format!("(allow file-read* (regex #\"^{ws_re}/{rel_re}$\"))")
+                        format!("^{ws_re}/{rel_re}$")
                     }
                     SafeWorkspaceException::RecursiveFilename(name) => {
                         let name_re = case_insensitive_ere_literal(&name);
-                        format!("(allow file-read* (regex #\"^{ws_re}(/.+)?/{name_re}$\"))")
+                        format!("^{ws_re}(/.+)?/{name_re}$")
                     }
                 };
-                emitted_exceptions.insert(rule);
+                let tok = format_sbpl_regex_token(&pat)?;
+                emitted_exceptions.insert(format!("(allow file-read* (regex {tok}))"));
             }
         }
         for rule in emitted_exceptions {
@@ -1013,6 +1019,9 @@ pub fn compile_sbpl_profile_with_options(
     sbpl.push_str(
         "(allow mach-lookup\n  \
          (global-name \"com.apple.system.logger\")\n  \
+         (global-name \"com.apple.system.notification_center\")\n  \
+         (global-name \"com.apple.system.opendirectoryd.libinfo\")\n  \
+         (global-name \"com.apple.dyld.closured\")\n  \
          (global-name \"com.apple.trustd.agent\")\n  \
          (global-name \"com.apple.bsd.dirhelper\"))\n",
     );
@@ -1128,7 +1137,10 @@ mod tests {
     fn escape_sbpl_regex_literal_escapes_ere_metacharacters() {
         let escaped = escape_sbpl_regex_literal(r#"/private/tmp/repo[a-z].*+?(foo)|$1""#)
             .expect("regex escape");
-        assert_eq!(escaped, r#"/private/tmp/repo\[a-z\]\.\*\+\?\(foo\)\|\$1\""#);
+        assert_eq!(escaped, r#"/private/tmp/repo\[a-z\]\.\*\+\?\(foo\)\|\$1""#);
+        let tok = format_sbpl_regex_token(&escaped).expect("token");
+        assert!(tok.starts_with('"') && tok.ends_with('"') && !tok.starts_with("#\""));
+        assert!(tok.contains(r#"\"#));
     }
 
     #[test]

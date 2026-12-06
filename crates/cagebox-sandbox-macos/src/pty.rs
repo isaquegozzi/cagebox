@@ -93,10 +93,10 @@ impl PtyPair {
         cmd.stdin(Stdio::from(slave_in))
             .stdout(Stdio::from(slave_out));
 
-        // SAFETY: `setsid` and `ioctl(TIOCSCTTY)` are async-signal-safe syscalls. `Command`
-        // dup2s stdin/stdout onto fd 0/1 before invoking `pre_exec`, so fd 0 is the slave PTY.
+        // SAFETY: `setsid`, `ioctl(TIOCSCTTY)`, `getpid`, and `tcsetpgrp` are async-signal-safe.
         let pre_exec_hook = || {
-            if unsafe { libc::setsid() } == -1 {
+            let pid = unsafe { libc::setsid() };
+            if pid == -1 {
                 return Err(io::Error::last_os_error());
             }
             let tiocsctty_arg: libc::c_int = 0;
@@ -110,6 +110,8 @@ impl PtyPair {
             {
                 return Err(io::Error::last_os_error());
             }
+            // Make child foreground process group of its isolated PTY so ECHO/TIOCSTI never SIGTTOU-stops it.
+            let _ = unsafe { libc::tcsetpgrp(libc::STDIN_FILENO, pid) };
             Ok(())
         };
         unsafe {

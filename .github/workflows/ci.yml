@@ -69,6 +69,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run full workspace & real macOS Seatbelt exploit tests
         run: cargo test --workspace -- --nocapture
+      - name: Dump macOS Seatbelt unified log on failure
+        if: failure()
+        run: log show --last 2m --style syslog --predicate 'eventMessage CONTAINS "Sandbox:"' 2>/dev/null | tail -n 50 || true
 
   windows-audit:
     name: Windows (Audit + Proxy + Job Object)
