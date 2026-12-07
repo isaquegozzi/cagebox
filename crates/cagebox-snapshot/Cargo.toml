@@ -15,6 +15,7 @@ cagebox-policy.workspace = true
 chrono.workspace = true
 getrandom.workspace = true
 globset.workspace = true
+notify.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

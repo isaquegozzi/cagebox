@@ -1,6 +1,6 @@
 use crate::error::LinuxSandboxError;
 use crate::probe::last_errno;
-use cagebox_policy::SandboxSpec;
+use cagebox_policy::{ChildControlHandle, SandboxSpec};
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -430,6 +430,84 @@ pub fn write_all_fd(fd: i32, mut data: &[u8]) -> Result<(), i32> {
         data = &data[n as usize..];
     }
     Ok(())
+}
+
+/// RAII guard guaranteeing [`ChildControlHandle::mark_exited`] is always invoked on normal exit,
+/// error return, or panic so subsequent control signals never target recycled PIDs.
+pub struct ControlExitGuard<'a> {
+    control: Option<&'a ChildControlHandle>,
+}
+
+impl<'a> ControlExitGuard<'a> {
+    pub fn new(control: Option<&'a ChildControlHandle>) -> Self {
+        Self { control }
+    }
+
+    pub fn mark_exited_now(&mut self) {
+        if let Some(ctrl) = self.control.take() {
+            ctrl.mark_exited();
+        }
+    }
+}
+
+impl Drop for ControlExitGuard<'_> {
+    fn drop(&mut self) {
+        self.mark_exited_now();
+    }
+}
+
+/// Registers a sandboxed child PID and its dedicated process group ID on `control`.
+///
+/// Guarantees that the host supervisor's own PGID is NEVER passed to `register_unix_process`
+/// (passing `0` as `pgid` if `child_pid` somehow matched `getpgrp()`), so `kill(-pgid, ...)`
+/// can never signal the supervisor process itself.
+pub fn register_unix_child_safely(control: Option<&ChildControlHandle>, child_pid: libc::pid_t) {
+    let Some(ctrl) = control else {
+        return;
+    };
+    if child_pid <= 1 {
+        return;
+    }
+    // SAFETY: `getpgrp` takes no pointers and is always safe.
+    let supervisor_pgid = unsafe { libc::getpgrp() };
+    let safe_pgid = if child_pid != supervisor_pgid {
+        child_pid as u32
+    } else {
+        0
+    };
+    ctrl.register_unix_process(child_pid as u32, safe_pgid);
+}
+
+/// Reads a 4-byte native-endian `libc::pid_t` sent over a status pipe (retrying on `EINTR`).
+pub fn read_pid_from_pipe(fd: i32) -> Option<libc::pid_t> {
+    let mut buf = [0u8; std::mem::size_of::<libc::pid_t>()];
+    let mut total = 0usize;
+    while total < buf.len() {
+        // SAFETY: `buf` slice is valid for the remaining bytes.
+        let n = unsafe {
+            libc::read(
+                fd,
+                buf[total..].as_mut_ptr().cast::<libc::c_void>(),
+                buf.len() - total,
+            )
+        };
+        if n < 0 {
+            if last_errno() == libc::EINTR {
+                continue;
+            }
+            return None;
+        }
+        if n == 0 {
+            break;
+        }
+        total += n as usize;
+    }
+    if total == buf.len() {
+        let pid = libc::pid_t::from_ne_bytes(buf);
+        if pid > 1 { Some(pid) } else { None }
+    } else {
+        None
+    }
 }
 
 /// Waits for `pid` retrying on `EINTR` and extracts a normalized Unix exit code.

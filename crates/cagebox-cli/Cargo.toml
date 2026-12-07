@@ -14,7 +14,6 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-blake3.workspace = true
 cagebox-handoff.workspace = true
 cagebox-policy.workspace = true
 cagebox-sandbox-linux.workspace = true
@@ -22,13 +21,18 @@ cagebox-sandbox-macos.workspace = true
 cagebox-snapshot.workspace = true
 chrono.workspace = true
 clap.workspace = true
+getrandom.workspace = true
 owo-colors.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
 [dev-dependencies]
+blake3.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true

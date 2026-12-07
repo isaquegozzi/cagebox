@@ -1,7 +1,8 @@
 use crate::child_util::{
-    ChildStage, PreparedCommand, PreparedEnv, close_stray_fds, create_cloexec_pipe, ensure_fd_ge_3,
-    read_stage_error, stage_error_to_sandbox_error, status_to_exit_code, wait_for_child_exit_code,
-    write_stage_error,
+    ChildStage, ControlExitGuard, PreparedCommand, PreparedEnv, close_stray_fds,
+    create_cloexec_pipe, ensure_fd_ge_3, read_pid_from_pipe, read_stage_error,
+    register_unix_child_safely, stage_error_to_sandbox_error, status_to_exit_code,
+    wait_for_child_exit_code, write_all_fd, write_stage_error,
 };
 use crate::error::LinuxSandboxError;
 use crate::landlock_rules::{PreparedLandlockPlan, apply_landlock_in_child, prepare_landlock_plan};
@@ -9,7 +10,8 @@ use crate::probe::last_errno;
 use crate::pty::{PtyPair, attach_pty_slave_in_child};
 use crate::seccomp::{CompiledSeccompFilter, SeccompConfig, compile_seccomp_filter};
 use cagebox_policy::{
-    DnsResolver, EgressProxy, EnforcementTier, IsolationMode, ProxyEventSink, SandboxSpec,
+    ChildControlHandle, DnsResolver, EgressProxy, EnforcementTier, IsolationMode, ProxyEventSink,
+    SandboxSpec,
 };
 use std::sync::Arc;
 
@@ -21,7 +23,10 @@ pub fn run_tier2(
     pty: Option<PtyPair>,
     resolver: Arc<dyn DnsResolver>,
     proxy_sink: Option<ProxyEventSink>,
+    control: Option<&ChildControlHandle>,
 ) -> Result<(i32, u16), LinuxSandboxError> {
+    let mut control_guard = ControlExitGuard::new(control);
+
     // 1. Fail-closed Tier 2 policy gates BEFORE starting proxy or forking!
     if spec.policy.linux.strict_netns {
         return Err(LinuxSandboxError::UsernsUnavailable(
@@ -71,6 +76,17 @@ pub fn run_tier2(
     };
 
     let (err_rd, err_wr) = create_cloexec_pipe()?;
+    let (pid_rd, pid_wr) = match create_cloexec_pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            unsafe {
+                libc::close(err_rd);
+                libc::close(err_wr);
+            }
+            proxy.stop();
+            return Err(e);
+        }
+    };
     // SAFETY: `getpid` is always safe.
     let supervisor_pid = unsafe { libc::getpid() };
     let pty_slave_fd = pty.as_ref().map_or(-1, PtyPair::slave_fd);
@@ -84,6 +100,8 @@ pub fn run_tier2(
         unsafe {
             libc::close(err_rd);
             libc::close(err_wr);
+            libc::close(pid_rd);
+            libc::close(pid_wr);
         }
         proxy.stop();
         return Err(LinuxSandboxError::NamespaceSetupFailed(format!(
@@ -95,6 +113,7 @@ pub fn run_tier2(
         // Subreaper Monitor: NEVER returns; exits via `_exit`.
         unsafe {
             libc::close(err_rd);
+            libc::close(pid_rd);
             if pty_master_fd >= 0 {
                 libc::close(pty_master_fd);
             }
@@ -102,6 +121,7 @@ pub fn run_tier2(
         tier2_subreaper_monitor(
             supervisor_pid,
             err_wr,
+            pid_wr,
             pty_slave_fd,
             spec.policy.workspace.isolate_pty,
             &cmd,
@@ -111,9 +131,17 @@ pub fn run_tier2(
         );
     }
 
-    // Parent: close child-side pipe write end immediately.
+    // Parent: close child-side pipe write ends immediately.
     unsafe {
         libc::close(err_wr);
+        libc::close(pid_wr);
+    }
+
+    // Receive the sandboxed Agent's PID (which has its own PGID via `setsid()` or `setpgid(0, 0)`,
+    // NEVER the supervisor's PGID!) before waiting for `execve` / exit.
+    let agent_pid = read_pid_from_pipe(pid_rd);
+    unsafe {
+        libc::close(pid_rd);
     }
 
     // Start PTY relay (closes parent's copy of slave_fd).
@@ -123,6 +151,9 @@ pub fn run_tier2(
             Err(e) => {
                 unsafe {
                     libc::close(err_rd);
+                    if let Some(apid) = agent_pid {
+                        let _ = libc::kill(apid, libc::SIGKILL);
+                    }
                 }
                 proxy.stop();
                 let _ = wait_for_child_exit_code(monitor_pid);
@@ -132,7 +163,8 @@ pub fn run_tier2(
         None => None,
     };
 
-    // Check `err_rd` for monitor / agent pre-exec error (clean EOF = `execve` succeeded).
+    // Check `err_rd` for monitor / agent pre-exec error (clean EOF = `execve` succeeded,
+    // meaning Agent has already executed `setsid()` / `setpgid(0, 0)` so PGID == `agent_pid`!).
     let pre_exec_err = read_stage_error(err_rd);
     unsafe {
         libc::close(err_rd);
@@ -146,9 +178,18 @@ pub fn run_tier2(
         return Err(stage_error_to_sandbox_error(stage, errno));
     }
 
+    // Register the sandboxed Agent PID + dedicated PGID for live pause/resume/abort
+    // (`CRIT-M3-01`) and `McpObserver` polling (`HIGH-M3-01`).
+    if let Some(apid) = agent_pid {
+        register_unix_child_safely(control, apid);
+    }
+
     // Wait for Subreaper Monitor (which does not exit until Agent AND every reparented orphan
     // descendant has been killed & reaped!).
     let exit_code = wait_for_child_exit_code(monitor_pid);
+
+    // Immediately unregister the PID/PGID once reaped so subsequent signals never touch recycled PIDs.
+    control_guard.mark_exited_now();
 
     if let Some(r) = relay {
         r.finish();
@@ -162,6 +203,7 @@ pub fn run_tier2(
 fn tier2_subreaper_monitor(
     supervisor_pid: libc::pid_t,
     err_fd: i32,
+    pid_fd: i32,
     pty_slave_fd: i32,
     isolate_pty: bool,
     cmd: &PreparedCommand,
@@ -180,7 +222,11 @@ fn tier2_subreaper_monitor(
     // 2. Become a subreaper so double-forked + `setsid()` orphans reparent here instead of PID 1!
     // SAFETY: integer arguments only.
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
-        write_stage_error(err_fd, ChildStage::Subreaper, last_errno());
+        let err = last_errno();
+        unsafe {
+            libc::close(pid_fd);
+        }
+        write_stage_error(err_fd, ChildStage::Subreaper, err);
         unsafe { libc::_exit(126) };
     }
 
@@ -192,12 +238,19 @@ fn tier2_subreaper_monitor(
     // SAFETY: Agent performs strictly async-signal-safe syscalls before `execve`.
     let agent_pid = unsafe { libc::fork() };
     if agent_pid < 0 {
-        write_stage_error(err_fd, ChildStage::ForkPid1, last_errno());
+        let err = last_errno();
+        unsafe {
+            libc::close(pid_fd);
+        }
+        write_stage_error(err_fd, ChildStage::ForkPid1, err);
         unsafe { libc::_exit(126) };
     }
 
     if agent_pid == 0 {
-        // Sandboxed Agent process.
+        // Sandboxed Agent process: close PID-reporting pipe immediately.
+        unsafe {
+            libc::close(pid_fd);
+        }
         unsafe {
             let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
             if libc::getppid() != monitor_pid {
@@ -263,9 +316,12 @@ fn tier2_subreaper_monitor(
         unsafe { libc::_exit(127) };
     }
 
-    // Monitor: close `err_fd` and `pty_slave_fd` immediately so parent sees EOF on `execve`
-    // and PTY master sees EOF/EIO when the agent tree exits.
+    // Monitor: report `agent_pid` back to the host supervisor, then close `pid_fd`, `err_fd`,
+    // and `pty_slave_fd` immediately so parent sees EOF on `execve` and PTY master sees EOF/EIO
+    // when the agent tree exits.
+    let _ = write_all_fd(pid_fd, &agent_pid.to_ne_bytes());
     unsafe {
+        libc::close(pid_fd);
         libc::close(err_fd);
         if pty_slave_fd >= 0 {
             libc::close(pty_slave_fd);

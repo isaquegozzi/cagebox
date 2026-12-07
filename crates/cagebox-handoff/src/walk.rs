@@ -247,6 +247,21 @@ fn is_windows_drive_prefix(seg: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
+/// Returns true if `meta` refers to a symlink or (on Windows) an NTFS reparse point / junction.
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 /// Safely reads a regular file without ever hanging on FIFOs/devices or OOMing on sparse files.
 ///
 /// Sequence:
@@ -262,7 +277,7 @@ pub fn safe_read_regular_file(
     let lstat = fs::symlink_metadata(path)?;
     let ft = lstat.file_type();
 
-    if ft.is_symlink() {
+    if is_symlink_or_reparse(&lstat) {
         return Err(HandoffError::SymlinkDestinationBlocked {
             path: path.to_path_buf(),
         });
@@ -679,10 +694,14 @@ fn walk_dir_recursive(
             continue;
         }
 
-        if ft.is_symlink() {
-            let target = fs::read_link(&full_path)?;
-            let target_str = target.to_string_lossy().into_owned();
-            let escapes = check_symlink_escapes_in_root(root, &rel_path, &target);
+        if is_symlink_or_reparse(&meta) {
+            let (target_str, escapes) = match fs::read_link(&full_path) {
+                Ok(target) => {
+                    let escapes = check_symlink_escapes_in_root(root, &rel_path, &target);
+                    (target.to_string_lossy().into_owned(), escapes)
+                }
+                Err(_) => ("<unreadable-reparse-point>".to_string(), true),
+            };
             let hash = blake3::hash(target_str.as_bytes()).to_hex().to_string();
             output.manifest.entries.insert(
                 rel_path.clone(),
@@ -967,7 +986,7 @@ fn resolve_symlink_posix_dfs(
             };
             let candidate = root.join(&rel_so_far);
             match fs::symlink_metadata(&candidate) {
-                Ok(meta) if meta.file_type().is_symlink() => match fs::read_link(&candidate) {
+                Ok(meta) if is_symlink_or_reparse(&meta) => match fs::read_link(&candidate) {
                     Ok(t) => {
                         if !hop_targets.contains(&t) {
                             hop_targets.push(t);

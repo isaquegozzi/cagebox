@@ -937,14 +937,30 @@ pub fn ensure_dir_private(dir: &Path) -> Result<(), SnapshotError> {
     Ok(())
 }
 
-/// Rejects `path` if it exists and is a symbolic link.
+/// Rejects `path` if it exists and is a symbolic link (or Windows reparse point).
 pub fn reject_if_symlink(path: &Path) -> Result<(), SnapshotError> {
     if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
+        && is_symlink_or_reparse(&meta)
     {
         return Err(SnapshotError::SymlinkEscape(path.to_path_buf()));
     }
     Ok(())
+}
+
+/// Returns `true` if `meta` represents a symlink (Unix/Windows) or a Windows NTFS reparse point
+/// (such as a directory junction / mount point).
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 pub(crate) fn open_private_rw_file(path: &Path) -> Result<File, SnapshotError> {

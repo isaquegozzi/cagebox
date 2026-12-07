@@ -1,7 +1,8 @@
 use crate::error::SnapshotError;
 use crate::paths::{ensure_dir_private, open_private_rw_file, validate_session_id};
 use cagebox_policy::{
-    EnforcementReport, IsolationMode, ObservedMcpProcess, ProxyDecision, ProxyEvent,
+    EnforcementReport, EnforcementTier, IsolationMode, ObservedMcpProcess, ProxyDecision,
+    ProxyEvent,
 };
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{
@@ -30,6 +31,7 @@ pub mod event_kind {
     pub const QUARANTINE_APPROVE: &str = "quarantine_approve";
     pub const QUARANTINE_REJECT: &str = "quarantine_reject";
     pub const REWIND: &str = "rewind";
+    pub const SESSION_ENFORCEMENT: &str = "session_enforcement";
     pub const SESSION_END: &str = "session_end";
 }
 
@@ -503,14 +505,92 @@ impl FlightRecorder {
         files_changed: i64,
     ) -> Result<CheckpointRecord, SnapshotError> {
         let mut conn = lock_conn(&self.conn)?;
-        exec_insert_checkpoint(
+        let record = exec_insert_checkpoint(
             &mut conn,
             session_id,
             step_num,
             label,
             manifest_hash,
             files_changed,
-        )
+        )?;
+        harden_recorder_permissions(&self.db_path)?;
+        Ok(record)
+    }
+
+    /// Appends a post-session audit event (such as `event_kind::REWIND`) to `session_id` inside
+    /// a `BEGIN IMMEDIATE` transaction (`HIGH-M3-08`).
+    ///
+    /// Fail-closed invariants:
+    /// - Validates `session_id` and verifies the existing unkeyed hash chain before appending.
+    /// - Appends the new event at `next_session_seq` chained to the current `chain_head_hash`.
+    /// - Atomically updates `sessions.chain_head_hash` if the session was finalized so
+    ///   `verify_unkeyed_chain`, `generate_receipt`, and `verify_receipt` stay consistent.
+    pub fn record_post_session_event(
+        &self,
+        session_id: &str,
+        kind: &str,
+        payload: &serde_json::Value,
+    ) -> Result<EventRecord, SnapshotError> {
+        validate_session_id(session_id)?;
+        let payload_json = serde_json::to_string(payload)?;
+        let mut conn = lock_conn(&self.conn)?;
+
+        let record = {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (chain, session) = verify_unkeyed_chain_in_tx(&tx, session_id)?;
+
+            let next_seq = chain.event_count + 1;
+            let prev_hash = chain.chain_head_hash;
+            let ts = now_utc_rfc3339();
+            let event_hash =
+                compute_event_hash(next_seq, session_id, &ts, kind, &payload_json, &prev_hash);
+
+            tx.execute(
+                "INSERT INTO events (
+                    session_id, session_seq, ts, kind, payload_json, prev_hash, event_hash
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    session_id,
+                    next_seq,
+                    &ts,
+                    kind,
+                    &payload_json,
+                    &prev_hash,
+                    &event_hash,
+                ],
+            )?;
+            let global_seq = tx.last_insert_rowid();
+
+            if session.ended_at.is_some() || session.chain_head_hash.is_some() {
+                let updated = tx.execute(
+                    "UPDATE sessions SET chain_head_hash = ?1 WHERE id = ?2",
+                    params![&event_hash, session_id],
+                )?;
+                if updated != 1 {
+                    return Err(SnapshotError::TamperDetected {
+                        session_id: session_id.to_string(),
+                        seq: next_seq,
+                        reason: "session row missing while updating post-session chain_head_hash"
+                            .into(),
+                    });
+                }
+            }
+
+            tx.commit()?;
+
+            EventRecord {
+                seq: global_seq,
+                session_id: session_id.to_string(),
+                session_seq: next_seq,
+                ts,
+                kind: kind.to_string(),
+                payload_json,
+                prev_hash,
+                event_hash,
+            }
+        };
+        harden_recorder_permissions(&self.db_path)?;
+        Ok(record)
     }
 
     /// Computes the next unused `step_num` for `session_id` (`0` if none exist yet).
@@ -702,6 +782,155 @@ impl SessionRecorder {
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// Atomically updates the active session's `sessions.enforcement_json` (and `os_backend` if
+    /// `enforcement_json` specifies a valid [`EnforcementTier`] `"tier"` field) with the confirmed
+    /// runtime backend enforcement report (`HIGH-M3-04`).
+    ///
+    /// Security invariants (fail-closed):
+    /// - Rejected if the session is already finalized.
+    /// - Inside a `BEGIN IMMEDIATE` transaction, verifies existing `sessions` metadata, full keyed
+    ///   event chain + RAM MAC, `checkpoints`, and `quarantine_items` before modifying anything.
+    /// - Appends an authenticated `event_kind::SESSION_ENFORCEMENT` event chained to the event log.
+    /// - Recomputes `session_meta_hash` and re-folds the supervisor's keyed RAM MAC over all
+    ///   verified events so `verify_integrity`, `finalize`, `verify_session_chain`,
+    ///   `verify_unkeyed_chain`, `generate_receipt`, and `verify_receipt` remain 100% consistent.
+    pub fn update_enforcement(&self, enforcement_json: &str) -> Result<(), SnapshotError> {
+        let parsed: serde_json::Value = serde_json::from_str(enforcement_json)?;
+        let parsed_tier: Option<EnforcementTier> = parsed
+            .get("tier")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok());
+
+        let mut inner = self.lock_inner()?;
+        if inner.finalized {
+            return Err(SnapshotError::InvalidState(format!(
+                "cannot update enforcement on finalized session '{}'",
+                self.session_id
+            )));
+        }
+
+        let expected_last_seq = inner.next_session_seq - 1;
+        let expected_last_hash = inner.last_event_hash.clone();
+        let expected_ram_mac = inner.ram_mac.clone();
+        let expected_meta_hash = inner.session_meta_hash.clone();
+        let expected_checkpoints = inner.checkpoints_macs.clone();
+        let expected_quarantine = inner.quarantine_macs.clone();
+        let session_key = inner.session_key;
+        let next_seq = inner.next_session_seq;
+
+        let ts = now_utc_rfc3339();
+        let prev_hash = expected_last_hash.clone();
+        let event_hash = compute_event_hash(
+            next_seq,
+            &self.session_id,
+            &ts,
+            event_kind::SESSION_ENFORCEMENT,
+            enforcement_json,
+            &prev_hash,
+        );
+
+        let (new_meta_hash, new_ram_mac) = {
+            let tx = inner
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+            verify_session_row_active(&tx, &self.session_id, &expected_meta_hash)?;
+            verify_full_keyed_replay_in_tx(
+                &tx,
+                &self.session_id,
+                &session_key,
+                &expected_meta_hash,
+                expected_last_seq,
+                &expected_last_hash,
+                &expected_ram_mac,
+            )?;
+            verify_checkpoints_and_quarantine_in_tx(
+                &tx,
+                &self.session_id,
+                &session_key,
+                &expected_checkpoints,
+                &expected_quarantine,
+            )?;
+
+            let mut sess = query_get_session(&tx, &self.session_id)?.ok_or_else(|| {
+                SnapshotError::TamperDetected {
+                    session_id: self.session_id.clone(),
+                    seq: expected_last_seq,
+                    reason: "session row missing during update_enforcement".into(),
+                }
+            })?;
+
+            let new_os_backend = parsed_tier
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| sess.os_backend.clone());
+
+            let updated = tx.execute(
+                "UPDATE sessions
+                 SET enforcement_json = ?1, os_backend = ?2
+                 WHERE id = ?3",
+                params![enforcement_json, &new_os_backend, &self.session_id],
+            )?;
+            if updated != 1 {
+                return Err(SnapshotError::TamperDetected {
+                    session_id: self.session_id.clone(),
+                    seq: expected_last_seq,
+                    reason: "session row update affected unexpected row count".into(),
+                });
+            }
+
+            tx.execute(
+                "INSERT INTO events (
+                    session_id, session_seq, ts, kind, payload_json, prev_hash, event_hash
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    &self.session_id,
+                    next_seq,
+                    &ts,
+                    event_kind::SESSION_ENFORCEMENT,
+                    enforcement_json,
+                    &prev_hash,
+                    &event_hash,
+                ],
+            )?;
+
+            sess.enforcement_json = enforcement_json.to_string();
+            sess.os_backend = new_os_backend;
+            let computed_meta_hash = compute_session_meta_hash_from_record(&sess);
+
+            // Re-fold the keyed RAM MAC starting from `computed_meta_hash` over all verified
+            // events `1..=next_seq` so `verify_integrity`, `finalize`, and `verify_session_chain`
+            // remain cryptographically consistent.
+            let mut cur_mac =
+                compute_ram_mac_step(&session_key, GENESIS_HASH, 0, &computed_meta_hash);
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT session_seq, event_hash
+                     FROM events
+                     WHERE session_id = ?1
+                     ORDER BY session_seq ASC",
+                )?;
+                let mut rows = stmt.query(params![&self.session_id])?;
+                while let Some(row) = rows.next()? {
+                    let seq: i64 = row.get(0)?;
+                    let hash: String = row.get(1)?;
+                    cur_mac = compute_ram_mac_step(&session_key, &cur_mac, seq, &hash);
+                }
+            }
+
+            tx.commit()?;
+            (computed_meta_hash, cur_mac)
+        };
+        harden_recorder_permissions(&self.db_path)?;
+
+        // Advance supervisor RAM state ONLY after SQLite commit succeeds.
+        inner.session_meta_hash = new_meta_hash;
+        inner.next_session_seq = next_seq + 1;
+        inner.last_event_hash = event_hash;
+        inner.ram_mac = new_ram_mac;
+
+        Ok(())
     }
 
     /// Appends an event inside a `BEGIN IMMEDIATE` transaction, verifying live DB integrity

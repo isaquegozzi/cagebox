@@ -1,5 +1,5 @@
 use crate::error::MacosSandboxError;
-use cagebox_policy::{ProxyEventSink, SandboxOutcome, SandboxSpec};
+use cagebox_policy::{ChildControlHandle, ProxyEventSink, SandboxOutcome, SandboxSpec};
 use std::path::{Path, PathBuf};
 
 /// Probed macOS Seatbelt runtime capabilities (used by `cagebox doctor` and pre-flight checks).
@@ -38,9 +38,23 @@ pub fn probe_capabilities() -> MacosCapabilities {
 /// On non-macOS hosts, always fails closed with [`MacosSandboxError::UnsupportedOs`].
 #[cfg(not(target_os = "macos"))]
 pub fn run_sandboxed(
+    spec: &SandboxSpec,
+    state_dir: Option<&Path>,
+    proxy_sink: Option<ProxyEventSink>,
+) -> Result<SandboxOutcome, MacosSandboxError> {
+    run_sandboxed_with_control(spec, state_dir, proxy_sink, None)
+}
+
+/// Executes a command under macOS Seatbelt (`sandbox-exec -f`) with an optional live
+/// [`ChildControlHandle`] for supervisor pause/abort (`on_spiral`) and MCP observation.
+///
+/// On non-macOS hosts, always fails closed with [`MacosSandboxError::UnsupportedOs`].
+#[cfg(not(target_os = "macos"))]
+pub fn run_sandboxed_with_control(
     _spec: &SandboxSpec,
     _state_dir: Option<&Path>,
     _proxy_sink: Option<ProxyEventSink>,
+    _control: Option<ChildControlHandle>,
 ) -> Result<SandboxOutcome, MacosSandboxError> {
     Err(MacosSandboxError::UnsupportedOs)
 }
@@ -113,6 +127,17 @@ mod macos_impl {
         state_dir: Option<&Path>,
         proxy_sink: Option<ProxyEventSink>,
     ) -> Result<SandboxOutcome, MacosSandboxError> {
+        run_sandboxed_with_control(spec, state_dir, proxy_sink, None)
+    }
+
+    pub fn run_sandboxed_with_control(
+        spec: &SandboxSpec,
+        state_dir: Option<&Path>,
+        proxy_sink: Option<ProxyEventSink>,
+        control: Option<ChildControlHandle>,
+    ) -> Result<SandboxOutcome, MacosSandboxError> {
+        let mut control_guard = ControlExitGuard::new(control.as_ref());
+
         if spec.command.is_empty() {
             return Err(MacosSandboxError::ExecFailed(
                 "command must not be empty".into(),
@@ -233,6 +258,21 @@ mod macos_impl {
             (spawned, guard)
         };
 
+        // Register the spawned `/usr/bin/sandbox-exec` PID and its dedicated PGID (`setsid()` or
+        // `setpgid(0, 0)` already executed in `pre_exec`) for live pause/abort & MCP observation.
+        if let Some(ctrl) = &control {
+            let child_pid = child.id();
+            // SAFETY: `getpgrp` takes no pointers and is always safe.
+            let supervisor_pgid = unsafe { libc::getpgrp() };
+            let safe_pgid =
+                if child_pid > 1 && i32::try_from(child_pid).is_ok_and(|p| p != supervisor_pgid) {
+                    child_pid
+                } else {
+                    0
+                };
+            ctrl.register_unix_process(child_pid, safe_pgid);
+        }
+
         // Stream & filter child stderr on a dedicated thread so pipe buffers never deadlock.
         let stderr_handle = child.stderr.take().map(|child_stderr| {
             thread::Builder::new()
@@ -244,6 +284,9 @@ mod macos_impl {
         });
 
         let wait_result = child.wait();
+
+        // Immediately unregister the reaped child PID/PGID so recycled PIDs are never signaled.
+        control_guard.mark_exited_now();
 
         // Reap any surviving descendants in the child's process group (SIGTERM -> grace -> SIGKILL).
         pgid_guard.reap();
@@ -557,6 +600,30 @@ mod macos_impl {
         !extra_rw_paths.iter().any(|rw| candidate.starts_with(rw))
     }
 
+    /// RAII guard guaranteeing [`ChildControlHandle::mark_exited`] is called on every exit
+    /// path (normal return, error, or panic) so recycled PIDs are never signaled.
+    struct ControlExitGuard<'a> {
+        control: Option<&'a ChildControlHandle>,
+    }
+
+    impl<'a> ControlExitGuard<'a> {
+        fn new(control: Option<&'a ChildControlHandle>) -> Self {
+            Self { control }
+        }
+
+        fn mark_exited_now(&mut self) {
+            if let Some(ctrl) = self.control.take() {
+                ctrl.mark_exited();
+            }
+        }
+    }
+
+    impl Drop for ControlExitGuard<'_> {
+        fn drop(&mut self) {
+            self.mark_exited_now();
+        }
+    }
+
     /// Reaps the child process group (`SIGTERM` -> short grace -> `SIGKILL`) on exit or drop.
     struct ProcessGroupGuard {
         pgid: Option<libc::pid_t>,
@@ -598,4 +665,4 @@ mod macos_impl {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos_impl::{probe_capabilities, run_sandboxed};
+pub use macos_impl::{probe_capabilities, run_sandboxed, run_sandboxed_with_control};

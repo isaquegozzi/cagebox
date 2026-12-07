@@ -17,8 +17,8 @@ pub use proxy::{
     DnsResolver, EgressProxy, ProxyDecision, ProxyEvent, ProxyEventSink, SystemDnsResolver,
 };
 pub use sandbox::{
-    AgentStateMode, EnforcementReport, EnforcementTier, IsolationMode, ObservedMcpProcess,
-    ResolvedPaths, SandboxOutcome, SandboxSpec,
+    AgentStateMode, ChildControlHandle, EnforcementReport, EnforcementTier, IsolationMode,
+    ObservedMcpProcess, ResolvedPaths, SandboxOutcome, SandboxSpec,
 };
 pub use schema::{
     AgentStateSection, CageboxSection, EnvironmentMode, EnvironmentSection, FilesystemSection,

@@ -3,7 +3,10 @@ use crate::cas::{
     open_regular_nofollow_nonblock,
 };
 use crate::error::SnapshotError;
-use crate::paths::{MAX_WALK_DEPTH, ensure_dir_private, reject_if_symlink, set_fd_mode_if_unix};
+use crate::paths::{
+    MAX_WALK_DEPTH, ensure_dir_private, is_symlink_or_reparse, reject_if_symlink,
+    set_fd_mode_if_unix,
+};
 use cagebox_policy::Policy;
 use chrono::{SecondsFormat, Utc};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -507,7 +510,7 @@ fn detect_sqlite_companions(db_path: &Path) -> Result<Vec<String>, SnapshotError
     Ok(found)
 }
 
-fn strip_sqlite_companion_suffix(rel: &str) -> Option<&str> {
+pub(crate) fn strip_sqlite_companion_suffix(rel: &str) -> Option<&str> {
     let lower = rel.to_ascii_lowercase();
     for suffix in ["-wal", "-shm", "-journal"] {
         if lower.ends_with(suffix) {
@@ -572,12 +575,12 @@ pub(crate) fn sanitized_mode(meta: &fs::Metadata, is_dir: bool) -> u32 {
     }
 }
 
-struct SnapshotExcludeMatcher {
+pub(crate) struct SnapshotExcludeMatcher {
     set: GlobSet,
 }
 
 impl SnapshotExcludeMatcher {
-    fn compile(patterns: &[String]) -> Result<Self, SnapshotError> {
+    pub(crate) fn compile(patterns: &[String]) -> Result<Self, SnapshotError> {
         let mut builder = GlobSetBuilder::new();
         for raw_pat in patterns {
             let pat: String = raw_pat.nfc().collect();
@@ -612,7 +615,7 @@ impl SnapshotExcludeMatcher {
         Ok(Self { set })
     }
 
-    fn should_exclude_dir(&self, rel: &str) -> bool {
+    pub(crate) fn should_exclude_dir(&self, rel: &str) -> bool {
         // Security invariant: NEVER exclude `__pycache__` (prevents `.pyc` backdoors surviving rewind).
         if is_pycache_path(rel) {
             return false;
@@ -621,7 +624,7 @@ impl SnapshotExcludeMatcher {
         self.set.is_match(nfc_rel)
     }
 
-    fn should_exclude_file(&self, rel: &str) -> bool {
+    pub(crate) fn should_exclude_file(&self, rel: &str) -> bool {
         // Security invariant: NEVER exclude `__pycache__/**` or SQLite DB files (`*.db`, `*.sqlite*`).
         if is_pycache_path(rel) || is_protected_sqlite_rel_path(rel) {
             return false;
@@ -631,12 +634,12 @@ impl SnapshotExcludeMatcher {
     }
 }
 
-fn is_pycache_path(rel: &str) -> bool {
+pub(crate) fn is_pycache_path(rel: &str) -> bool {
     rel.split('/')
         .any(|seg| seg.eq_ignore_ascii_case("__pycache__"))
 }
 
-fn is_protected_sqlite_rel_path(rel: &str) -> bool {
+pub(crate) fn is_protected_sqlite_rel_path(rel: &str) -> bool {
     if has_sqlite_extension(Path::new(rel)) {
         return true;
     }
@@ -644,6 +647,345 @@ fn is_protected_sqlite_rel_path(rel: &str) -> bool {
         return has_sqlite_extension(Path::new(base));
     }
     false
+}
+
+/// Scans session manifest directories under `manifests_root` (`step-*.manifest.json`) and prunes
+/// the oldest non-`pre-session` manifests first (falling back to oldest `pre-session` manifests
+/// only if total manifests still exceed `max_snapshots`), always retaining the newest
+/// `max_snapshots` manifests safely without ever following symlinks (`LOW-M3-02`).
+///
+/// Returns the number of manifest files removed.
+pub fn prune_old_snapshots(
+    manifests_root: &Path,
+    max_snapshots: usize,
+) -> Result<usize, SnapshotError> {
+    if max_snapshots == 0 {
+        return Ok(0);
+    }
+
+    let root_meta = match fs::symlink_metadata(manifests_root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(SnapshotError::Io(e)),
+    };
+    if is_symlink_or_reparse(&root_meta) {
+        return Err(SnapshotError::SymlinkEscape(manifests_root.to_path_buf()));
+    }
+    if !root_meta.is_dir() {
+        return Err(SnapshotError::InvalidState(format!(
+            "manifests root '{}' is not a directory",
+            manifests_root.display()
+        )));
+    }
+
+    struct ManifestCandidate {
+        subdir_name: Option<String>,
+        file_name: String,
+        path: PathBuf,
+        is_pre_session: bool,
+        sort_ts_nanos: i128,
+        step_num: i64,
+    }
+
+    let mut candidates: Vec<ManifestCandidate> = Vec::new();
+    let mut dirs_to_scan: Vec<(Option<String>, PathBuf)> =
+        vec![(None, manifests_root.to_path_buf())];
+
+    for entry in fs::read_dir(manifests_root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if is_symlink_or_reparse(&meta) {
+            // Never descend into symlinked session directories.
+            continue;
+        }
+        if meta.is_dir()
+            && let Some(sub_name) = entry.file_name().to_str().map(String::from)
+        {
+            dirs_to_scan.push((Some(sub_name), path));
+        }
+    }
+
+    for (subdir_name, dir_path) in dirs_to_scan {
+        for entry in fs::read_dir(&dir_path)? {
+            let entry = entry?;
+            let Some(file_name) = entry.file_name().to_str().map(String::from) else {
+                continue;
+            };
+            let Some(step_num) = parse_manifest_step_filename(&file_name) else {
+                continue;
+            };
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if is_symlink_or_reparse(&meta) {
+                return Err(SnapshotError::SymlinkEscape(path));
+            }
+            if !meta.file_type().is_file() {
+                continue;
+            }
+
+            let fallback_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i128)
+                .unwrap_or(0);
+
+            let (is_pre_session, sort_ts_nanos) = read_manifest_prune_meta(&path, fallback_nanos);
+
+            candidates.push(ManifestCandidate {
+                subdir_name: subdir_name.clone(),
+                file_name,
+                path,
+                is_pre_session,
+                sort_ts_nanos,
+                step_num,
+            });
+        }
+    }
+
+    if candidates.len() <= max_snapshots {
+        return Ok(0);
+    }
+
+    let excess = candidates.len() - max_snapshots;
+    // Eviction priority: oldest non-`pre-session` first, then oldest `pre-session` if still over cap.
+    candidates.sort_by(|a, b| {
+        a.is_pre_session
+            .cmp(&b.is_pre_session)
+            .then_with(|| a.sort_ts_nanos.cmp(&b.sort_ts_nanos))
+            .then_with(|| a.step_num.cmp(&b.step_num))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let mut pruned = 0usize;
+    let mut touched_subdirs: BTreeSet<String> = BTreeSet::new();
+    for item in candidates.into_iter().take(excess) {
+        if unlink_manifest_nofollow(
+            manifests_root,
+            item.subdir_name.as_deref(),
+            &item.file_name,
+            &item.path,
+        )? {
+            pruned += 1;
+            if let Some(sub) = item.subdir_name {
+                touched_subdirs.insert(sub);
+            }
+        }
+    }
+
+    // Best-effort cleanup of empty session directories after pruning all their manifests.
+    for sub in touched_subdirs {
+        let _ = remove_empty_subdir_nofollow(manifests_root, &sub);
+    }
+
+    Ok(pruned)
+}
+
+fn parse_manifest_step_filename(name: &str) -> Option<i64> {
+    let rest = name.strip_prefix("step-")?;
+    let num_str = rest.strip_suffix(".manifest.json")?;
+    num_str.parse::<i64>().ok()
+}
+
+fn read_manifest_prune_meta(path: &Path, fallback_nanos: i128) -> (bool, i128) {
+    const MAX_PRUNE_READ_BYTES: u64 = 64 * 1024 * 1024;
+    let Ok(f) = open_regular_nofollow_nonblock(path) else {
+        return (false, fallback_nanos);
+    };
+    let Ok(fd_meta) = f.metadata() else {
+        return (false, fallback_nanos);
+    };
+    if !fd_meta.file_type().is_file() || fd_meta.len() > MAX_PRUNE_READ_BYTES {
+        return (false, fallback_nanos);
+    }
+    let mut raw = Vec::with_capacity(fd_meta.len().min(MAX_PRUNE_READ_BYTES) as usize);
+    if f.take(MAX_PRUNE_READ_BYTES + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+        || (raw.len() as u64) > MAX_PRUNE_READ_BYTES
+    {
+        return (false, fallback_nanos);
+    }
+
+    #[derive(Deserialize)]
+    struct MinimalManifestMeta {
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        created_at: String,
+    }
+
+    let Ok(parsed) = serde_json::from_slice::<MinimalManifestMeta>(&raw) else {
+        return (false, fallback_nanos);
+    };
+    let ts_nanos = chrono::DateTime::parse_from_rfc3339(&parsed.created_at)
+        .ok()
+        .and_then(|dt| dt.timestamp_nanos_opt().map(i128::from))
+        .unwrap_or(fallback_nanos);
+    (parsed.label == "pre-session", ts_nanos)
+}
+
+fn unlink_manifest_nofollow(
+    manifests_root: &Path,
+    subdir_name: Option<&str>,
+    file_name: &str,
+    full_path: &Path,
+) -> Result<bool, SnapshotError> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_root = CString::new(manifests_root.as_os_str().as_bytes()).map_err(|_| {
+            SnapshotError::InvalidState(format!(
+                "path contains NUL: '{}'",
+                manifests_root.display()
+            ))
+        })?;
+        let root_raw = unsafe {
+            libc::open(
+                c_root.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if root_raw < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(SnapshotError::SymlinkEscape(manifests_root.to_path_buf()));
+            }
+            return Err(SnapshotError::Io(err));
+        }
+        let root_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+        let parent_fd = if let Some(sub) = subdir_name {
+            let c_sub = CString::new(sub.as_bytes()).map_err(|_| {
+                SnapshotError::InvalidState(format!("subdir name contains NUL: '{sub}'"))
+            })?;
+            let sub_raw = unsafe {
+                libc::openat(
+                    root_fd.as_raw_fd(),
+                    c_sub.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if sub_raw < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    return Ok(false);
+                }
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(SnapshotError::SymlinkEscape(manifests_root.join(sub)));
+                }
+                return Err(SnapshotError::Io(err));
+            }
+            unsafe { OwnedFd::from_raw_fd(sub_raw) }
+        } else {
+            root_fd
+        };
+
+        let c_leaf = CString::new(file_name.as_bytes()).map_err(|_| {
+            SnapshotError::InvalidState(format!("manifest filename contains NUL: '{file_name}'"))
+        })?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let st_rc = unsafe {
+            libc::fstatat(
+                parent_fd.as_raw_fd(),
+                c_leaf.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if st_rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(false);
+            }
+            return Err(SnapshotError::Io(err));
+        }
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFLNK {
+            return Err(SnapshotError::SymlinkEscape(full_path.to_path_buf()));
+        }
+        if ftype != libc::S_IFREG {
+            return Ok(false);
+        }
+
+        let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), 0) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(false);
+            }
+            return Err(SnapshotError::Io(err));
+        }
+        Ok(true)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (manifests_root, subdir_name, file_name);
+        let meta = match fs::symlink_metadata(full_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(SnapshotError::Io(e)),
+        };
+        if is_symlink_or_reparse(&meta) {
+            return Err(SnapshotError::SymlinkEscape(full_path.to_path_buf()));
+        }
+        if !meta.file_type().is_file() {
+            return Ok(false);
+        }
+        match fs::remove_file(full_path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(SnapshotError::Io(e)),
+        }
+    }
+}
+
+fn remove_empty_subdir_nofollow(manifests_root: &Path, sub: &str) -> Result<(), SnapshotError> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_root = CString::new(manifests_root.as_os_str().as_bytes()).map_err(|_| {
+            SnapshotError::InvalidState(format!(
+                "path contains NUL: '{}'",
+                manifests_root.display()
+            ))
+        })?;
+        let root_raw = unsafe {
+            libc::open(
+                c_root.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if root_raw < 0 {
+            return Ok(());
+        }
+        let root_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+        let Ok(c_sub) = CString::new(sub.as_bytes()) else {
+            return Ok(());
+        };
+        let _ = unsafe { libc::unlinkat(root_fd.as_raw_fd(), c_sub.as_ptr(), libc::AT_REMOVEDIR) };
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let sub_path = manifests_root.join(sub);
+        if let Ok(meta) = fs::symlink_metadata(&sub_path)
+            && !is_symlink_or_reparse(&meta)
+            && meta.is_dir()
+        {
+            let _ = fs::remove_dir(&sub_path);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -682,5 +1024,70 @@ mod tests {
 
         let loaded = load_manifest(&mdir, 0).unwrap();
         assert_eq!(loaded, manifest);
+    }
+
+    #[test]
+    fn exp_077_prune_old_snapshots_preserves_pre_session_and_newest_within_cap() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.txt"), b"v0").unwrap();
+
+        let cas = CasStore::open(&tmp.path().join("cas")).unwrap();
+        let snapshots_root = tmp.path().join("snapshots");
+        let policy = Policy::default();
+
+        // Helper to write a manifest with deterministic `created_at` so ordering is exact.
+        let write_timed = |sess: &str, step: i64, label: &str, created_at: &str| {
+            let dir = snapshots_root.join(sess);
+            let mut m = take_snapshot(&ws, &cas, &dir, sess, step, label, &policy).unwrap();
+            m.created_at = created_at.to_string();
+            m.manifest_hash = compute_manifest_hash(&m).unwrap();
+            write_manifest_atomic(&dir, &m).unwrap();
+        };
+
+        // Session 1: pre-session + 2 periodic checkpoints + post-session (4 manifests)
+        write_timed("sess-1", 0, "pre-session", "2026-12-06T10:00:00.000Z");
+        write_timed("sess-1", 1, "periodic", "2026-12-06T10:01:00.000Z");
+        write_timed("sess-1", 2, "periodic", "2026-12-06T10:02:00.000Z");
+        write_timed("sess-1", 3, "post-session", "2026-12-06T10:03:00.000Z");
+        // Session 2: pre-session + post-session (2 manifests)
+        write_timed("sess-2", 0, "pre-session", "2026-12-06T11:00:00.000Z");
+        write_timed("sess-2", 1, "post-session", "2026-12-06T11:01:00.000Z");
+
+        // Total = 6 manifests. Prune to max_snapshots = 3 -> should prune 3 oldest non-pre-session
+        // (`sess-1/step-1`, `sess-1/step-2`, `sess-1/step-3`), preserving BOTH `pre-session`
+        // baselines AND the newest `sess-2/step-1`!
+        let pruned = prune_old_snapshots(&snapshots_root, 3).unwrap();
+        assert_eq!(pruned, 3);
+        assert!(manifest_path(&snapshots_root.join("sess-1"), 0).exists());
+        assert!(!manifest_path(&snapshots_root.join("sess-1"), 1).exists());
+        assert!(!manifest_path(&snapshots_root.join("sess-1"), 2).exists());
+        assert!(!manifest_path(&snapshots_root.join("sess-1"), 3).exists());
+        assert!(manifest_path(&snapshots_root.join("sess-2"), 0).exists());
+        assert!(manifest_path(&snapshots_root.join("sess-2"), 1).exists());
+
+        // Prune again to max_snapshots = 1 -> prunes remaining non-pre-session (`sess-2/step-1`)
+        // AND oldest `pre-session` (`sess-1/step-0`), keeping ONLY latest `pre-session` (`sess-2/step-0`)!
+        let pruned2 = prune_old_snapshots(&snapshots_root, 1).unwrap();
+        assert_eq!(pruned2, 2);
+        assert!(!manifest_path(&snapshots_root.join("sess-1"), 0).exists());
+        assert!(manifest_path(&snapshots_root.join("sess-2"), 0).exists());
+        assert!(!manifest_path(&snapshots_root.join("sess-2"), 1).exists());
+
+        // Already at cap -> no-op.
+        assert_eq!(prune_old_snapshots(&snapshots_root, 1).unwrap(), 0);
+
+        // Symlinked manifest fails closed (`SymlinkEscape`).
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.json");
+            fs::write(&outside, b"{}").unwrap();
+            std::os::unix::fs::symlink(&outside, manifest_path(&snapshots_root.join("sess-2"), 99))
+                .unwrap();
+            let err = prune_old_snapshots(&snapshots_root, 1).unwrap_err();
+            assert!(matches!(err, SnapshotError::SymlinkEscape(_)));
+            assert!(outside.exists());
+        }
     }
 }

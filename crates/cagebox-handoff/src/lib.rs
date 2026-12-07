@@ -21,9 +21,10 @@ pub use parsers::{
     analyze_cargo_toml_change, analyze_package_json_change, inspect_git_config, parse_strict_json,
 };
 pub use quarantine::{
-    ProjectLock, QuarantineHoldRequest, QuarantineItem, QuarantineStatus, QuarantineStore,
-    RejectedFile, SyncReport, atomic_write_file, compute_quarantine_hash, evaluate_and_sync,
-    verify_no_symlinks_in_destination,
+    LiveQuarantineReport, ProjectLock, QuarantineHoldRequest, QuarantineItem, QuarantineStatus,
+    QuarantineStore, RejectedFile, SyncReport, atomic_write_file, atomic_write_file_checked,
+    compute_quarantine_hash, evaluate_and_sync, evaluate_and_sync_with_held_lock,
+    evaluate_live_and_quarantine, verify_no_symlinks_in_destination,
 };
 pub use walk::{
     EntryKind, MAX_WALK_DEPTH, SafeFileRead, WalkEntry, WalkOptions, WalkOutput, WalkRejection,

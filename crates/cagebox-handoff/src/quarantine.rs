@@ -7,8 +7,8 @@ use crate::error::HandoffError;
 use crate::walk::safe_read_regular_file;
 use crate::walk::{
     EntryKind, SafeFileRead, WalkEntry, WalkOptions, WorkspaceManifest,
-    check_symlink_escapes_with_roots, strip_special_mode_bits, validate_quarantine_rel_path,
-    validate_rel_path, walk_workspace,
+    check_symlink_escapes_with_roots, is_symlink_or_reparse, strip_special_mode_bits,
+    validate_quarantine_rel_path, validate_rel_path, walk_workspace,
 };
 use cagebox_policy::Policy;
 use chrono::{DateTime, Utc};
@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 #[cfg(not(unix))]
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 #[cfg(not(unix))]
 use std::sync::atomic::Ordering;
@@ -126,6 +126,33 @@ impl SyncReport {
     }
 }
 
+/// Outcome of [`evaluate_live_and_quarantine`] for post-session `--mode live` quarantine gating
+/// (`CRIT-M3-02`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveQuarantineReport {
+    pub quarantined: Vec<QuarantineItem>,
+    pub safe_changed_paths: Vec<String>,
+    pub paths_to_revert_to_baseline: Vec<String>,
+    pub paths_to_remove_newly_created: Vec<String>,
+    pub rejected_files: Vec<RejectedFile>,
+}
+
+impl LiveQuarantineReport {
+    /// Returns true if any live-mode mutations were held in quarantine.
+    pub fn has_quarantined(&self) -> bool {
+        !self.quarantined.is_empty()
+    }
+
+    /// Suggested process exit code for `--non-interactive` sessions (`42` if quarantined items exist).
+    pub fn non_interactive_exit_code(&self) -> i32 {
+        if self.quarantined.is_empty() {
+            0
+        } else {
+            crate::error::EXIT_CODE_QUARANTINE_PENDING
+        }
+    }
+}
+
 /// Computes canonical `BLAKE3(metadata || bytes)` for zero-TOCTOU quarantine integrity verification.
 pub fn compute_quarantine_hash(
     rel_path: &str,
@@ -196,6 +223,14 @@ impl QuarantineStore {
 
     /// Freezes a mutation in the quarantine store (`0700` item dir, `0600` blob and `meta.json`).
     pub fn hold(&self, req: QuarantineHoldRequest) -> Result<QuarantineItem, HandoffError> {
+        self.hold_for_session(req, &self.session_id)
+    }
+
+    fn hold_for_session(
+        &self,
+        req: QuarantineHoldRequest,
+        session_id: &str,
+    ) -> Result<QuarantineItem, HandoffError> {
         let rel_path = validate_quarantine_rel_path(&req.rel_path)?;
         let stripped_mode = strip_special_mode_bits(req.mode);
         let blob_hash = compute_quarantine_hash(
@@ -222,9 +257,15 @@ impl QuarantineStore {
             }
         };
 
+        let effective_session_id = if session_id.is_empty() {
+            self.session_id.clone()
+        } else {
+            session_id.to_string()
+        };
+
         let item = QuarantineItem {
             id: id.clone(),
-            session_id: self.session_id.clone(),
+            session_id: effective_session_id,
             rel_path,
             mutation_kind: req.mutation_kind,
             entry_kind: req.entry_kind,
@@ -254,7 +295,7 @@ impl QuarantineStore {
     pub fn list(&self) -> Result<Vec<QuarantineItem>, HandoffError> {
         match fs::symlink_metadata(&self.root_dir) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if is_symlink_or_reparse(&meta) {
                     return Err(HandoffError::SymlinkDestinationBlocked {
                         path: self.root_dir.clone(),
                     });
@@ -271,7 +312,7 @@ impl QuarantineStore {
         for entry_res in fs::read_dir(&self.root_dir)? {
             let entry = entry_res?;
             let meta = fs::symlink_metadata(entry.path())?;
-            if !meta.file_type().is_dir() {
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
                 continue;
             }
             let meta_path = entry.path().join("meta.json");
@@ -465,10 +506,37 @@ pub struct ProjectLock {
 
 impl ProjectLock {
     pub fn acquire(lock_path: &Path) -> Result<Self, HandoffError> {
+        match Self::acquire_inner(lock_path, true)? {
+            Some(lock) => Ok(lock),
+            None => Err(HandoffError::LockFailed {
+                path: lock_path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "blocking project lock acquisition unexpectedly returned WouldBlock",
+                ),
+            }),
+        }
+    }
+
+    /// Attempts to acquire an exclusive per-project lock without blocking; returns `Ok(None)`
+    /// if the lock is currently held by another process or handle.
+    pub fn try_acquire(lock_path: &Path) -> Result<Option<Self>, HandoffError> {
+        Self::acquire_inner(lock_path, false)
+    }
+
+    fn acquire_inner(lock_path: &Path, blocking: bool) -> Result<Option<Self>, HandoffError> {
         if let Some(parent) = lock_path.parent()
             && !parent.as_os_str().is_empty()
         {
             ensure_private_dir(parent)?;
+        }
+
+        if let Ok(meta) = fs::symlink_metadata(lock_path)
+            && is_symlink_or_reparse(&meta)
+        {
+            return Err(HandoffError::SymlinkDestinationBlocked {
+                path: lock_path.to_path_buf(),
+            });
         }
 
         let mut opts = OpenOptions::new();
@@ -488,15 +556,27 @@ impl ProjectLock {
         {
             use std::os::unix::io::AsRawFd;
             let fd = file.as_raw_fd();
+            let flags = if blocking {
+                libc::LOCK_EX
+            } else {
+                libc::LOCK_EX | libc::LOCK_NB
+            };
             loop {
-                // SAFETY: `fd` is a valid open file descriptor owned by `file`, and `LOCK_EX` is a valid flock flag.
-                let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+                // SAFETY: `fd` is a valid open file descriptor owned by `file`, and `flags` are valid flock flags.
+                let rc = unsafe { libc::flock(fd, flags) };
                 if rc == 0 {
                     break;
                 }
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
                     continue;
+                }
+                if !blocking
+                    && (err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                        || err.raw_os_error() == Some(libc::EAGAIN))
+                {
+                    return Ok(None);
                 }
                 return Err(HandoffError::LockFailed {
                     path: lock_path.to_path_buf(),
@@ -508,33 +588,40 @@ impl ProjectLock {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Foundation::HANDLE;
-            use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
+            use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+            use windows_sys::Win32::Storage::FileSystem::{
+                LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+            };
             use windows_sys::Win32::System::IO::OVERLAPPED;
 
             let handle: HANDLE = file.as_raw_handle();
+            let flags = if blocking {
+                LOCKFILE_EXCLUSIVE_LOCK
+            } else {
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY
+            };
             // SAFETY: `OVERLAPPED` is a plain C struct; zeroing selects byte offset 0 with no event handle.
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
             // SAFETY: `handle` is a valid open file handle owned by `file` and `overlapped` points to valid stack storage.
-            let ok = unsafe {
-                LockFileEx(
-                    handle,
-                    LOCKFILE_EXCLUSIVE_LOCK,
-                    0,
-                    u32::MAX,
-                    u32::MAX,
-                    &mut overlapped,
-                )
-            };
+            let ok = unsafe { LockFileEx(handle, flags, 0, u32::MAX, u32::MAX, &mut overlapped) };
             if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                if !blocking && err.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+                    return Ok(None);
+                }
                 return Err(HandoffError::LockFailed {
                     path: lock_path.to_path_buf(),
-                    source: std::io::Error::last_os_error(),
+                    source: err,
                 });
             }
         }
 
-        Ok(Self { _file: file })
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = blocking;
+        }
+
+        Ok(Some(Self { _file: file }))
     }
 }
 
@@ -582,7 +669,42 @@ pub fn evaluate_and_sync(
     policy: &Policy,
 ) -> Result<SyncReport, HandoffError> {
     let _lock = ProjectLock::acquire(lock_path)?;
+    evaluate_and_sync_inner(
+        baseline,
+        staged_dir,
+        host_workspace,
+        quarantine_store,
+        policy,
+    )
+}
 
+/// Runs the 3-way Trust-Handoff Sync Engine under a caller-held per-project `ProjectLock`
+/// (`MED-M3-02`), avoiding any unlock/re-lock race window around handoff sync.
+///
+/// Callers MUST hold the exclusive project `handoff.lock` for the full duration of this call.
+pub fn evaluate_and_sync_with_held_lock(
+    baseline: &WorkspaceManifest,
+    staged_dir: &Path,
+    host_workspace: &Path,
+    quarantine_store: &QuarantineStore,
+    policy: &Policy,
+) -> Result<SyncReport, HandoffError> {
+    evaluate_and_sync_inner(
+        baseline,
+        staged_dir,
+        host_workspace,
+        quarantine_store,
+        policy,
+    )
+}
+
+fn evaluate_and_sync_inner(
+    baseline: &WorkspaceManifest,
+    staged_dir: &Path,
+    host_workspace: &Path,
+    quarantine_store: &QuarantineStore,
+    policy: &Policy,
+) -> Result<SyncReport, HandoffError> {
     let walk_opts = WalkOptions {
         max_file_size_bytes: policy.snapshot.max_file_size_bytes,
         max_files: policy.snapshot.max_files,
@@ -928,6 +1050,412 @@ pub fn evaluate_and_sync(
     Ok(report)
 }
 
+/// Post-session Trust-Handoff Quarantine Gate for `--mode live` (`CRIT-M3-02`, `EXP-060`).
+///
+/// Unlike [`evaluate_and_sync`] (which diffs a separate `staged_dir` before touching the host),
+/// in `--mode live` the agent mutated `host_root` directly. This function:
+///
+/// 1. Safely walks current `host_root` (`lstat`, bounded depth/count, rejects FIFOs/devices/sparse
+///    files, strips SUID/SGID) WITHOUT skipping `.git/**` (because live-mode mutations can alter
+///    host `.git/hooks/*` and `.git/config` directly).
+/// 2. Diffs current `host_root` against `host_baseline` across `Created`, `Modified`, `Deleted`,
+///    `TypeSwapped`, permission changes, and newly introduced hardlinks/symlinks.
+/// 3. Classifies every mutation with the same inviolable self-protection (`**/cagebox.toml`),
+///    protected host secrets (`.env*`, `*.pem`, etc. — including live deletions!), `.git/**`
+///    (ALWAYS `GitVector`/`CRITICAL` when `quarantine_git_vectors` is enabled OR
+///    `sync_git_dir == false`), IDE/agent configs, semantic `package.json`/`Cargo.toml` diffs,
+///    build/CI/shell files, executables, and escaping symlinks rules.
+/// 4. Freezes EVERY quarantined mutation in `store` (`QuarantineStore::hold`) with
+///    `host_baseline_hash` set to the pre-session baseline hash so that after `cagebox-cli`
+///    reverts the host file to baseline (or removes newly created files), explicit operator
+///    `cagebox handoff approve <id>` passes zero-TOCTOU drift verification cleanly.
+/// 5. Records quarantined paths in `paths_to_revert_to_baseline` (if present in `host_baseline`,
+///    ordered shallowest-first) or `paths_to_remove_newly_created` (if newly created, ordered
+///    deepest-first), while leaving benign edits in `safe_changed_paths` untouched on host.
+pub fn evaluate_live_and_quarantine(
+    host_root: &Path,
+    host_baseline: &WorkspaceManifest,
+    policy: &Policy,
+    session_id: &str,
+    store: &QuarantineStore,
+) -> Result<LiveQuarantineReport, HandoffError> {
+    let walk_opts = WalkOptions {
+        max_file_size_bytes: policy.snapshot.max_file_size_bytes,
+        max_files: policy.snapshot.max_files,
+        fail_on_rejected: false,
+        // CRITICAL (`CRIT-M3-02`): Never skip `.git` in live mode — host `.git/**` can be mutated directly!
+        skip_git_dir: false,
+        skip_ephemeral_globs: policy.handoff.ignore_ephemeral_dirs.clone(),
+        cache_manifest_bytes: false,
+    };
+
+    let current_walk = walk_workspace(host_root, &walk_opts)?;
+
+    let mut report = LiveQuarantineReport {
+        rejected_files: current_walk
+            .rejected
+            .into_iter()
+            .map(|r| RejectedFile {
+                rel_path: r.rel_path,
+                reason: r.reason,
+            })
+            .collect(),
+        ..LiveQuarantineReport::default()
+    };
+
+    // Track paths rejected by walker or skipped under ephemeral globs so we never misinterpret
+    // them as deleted when `host_baseline` was captured without ephemeral pruning.
+    let rejected_paths: BTreeSet<String> = report
+        .rejected_files
+        .iter()
+        .map(|r| r.rel_path.clone())
+        .collect();
+    let skipped_ephemeral_paths: BTreeSet<String> =
+        current_walk.skipped_ephemeral.into_iter().collect();
+
+    let mut all_paths: BTreeSet<String> = BTreeSet::new();
+    all_paths.extend(host_baseline.entries.keys().cloned());
+    all_paths.extend(current_walk.manifest.entries.keys().cloned());
+
+    // Precompute container dirs with children in `current_walk` so newly created non-TypeSwapped
+    // container dirs (e.g. `.vscode` holding `.vscode/tasks.json`, or `.git/hooks` holding
+    // `.git/hooks/pre-commit`) don't mask their children's exact semantic classifications.
+    let mut current_dirs_with_children: BTreeSet<String> = BTreeSet::new();
+    for path in current_walk.manifest.entries.keys() {
+        let mut cur = path.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if !current_dirs_with_children.insert(parent.to_string()) {
+                break;
+            }
+            cur = parent;
+        }
+    }
+
+    let mut quarantined_paths: BTreeSet<String> = BTreeSet::new();
+
+    for rel_path in all_paths {
+        if rejected_paths.contains(&rel_path) {
+            continue;
+        }
+
+        let base = host_baseline.entries.get(&rel_path);
+        let current = current_walk.manifest.entries.get(&rel_path);
+
+        // If `current` was intentionally skipped by `skip_ephemeral_globs`, do not report a
+        // baseline entry inside that ephemeral tree as deleted.
+        if current.is_none()
+            && (skipped_ephemeral_paths.contains(&rel_path)
+                || has_ancestor_in(&rel_path, &skipped_ephemeral_paths))
+        {
+            continue;
+        }
+
+        let Some(mutation_kind) = determine_live_mutation_kind(base, current) else {
+            continue;
+        };
+
+        if mutation_kind == MutationKind::Created
+            && current.is_some_and(|c| c.kind == EntryKind::Dir)
+            && current_dirs_with_children.contains(&rel_path)
+            && !is_cagebox_self_protected_path(&rel_path)
+            && !is_protected_host_secret(&rel_path, policy)
+        {
+            continue;
+        }
+
+        // CRITICAL: In live mode, `host_root` ALREADY contains the mutated post-session bytes.
+        // `before_bytes` MUST come ONLY from `host_baseline`'s cached pre-session bytes (NEVER
+        // read from `host_root`, which would make `before == after` and hide manifest diffs!).
+        let before_bytes_ref = base.and_then(|b| {
+            if b.kind == EntryKind::File {
+                b.cached_bytes.as_deref()
+            } else {
+                None
+            }
+        });
+
+        let current_file_read = if let Some(c) = current
+            && c.kind == EntryKind::File
+        {
+            match safe_read_regular_in_root(
+                host_root,
+                &rel_path,
+                policy.snapshot.max_file_size_bytes,
+            ) {
+                Ok(read) => {
+                    let inode_changed =
+                        (c.dev != 0 || c.ino != 0) && (read.dev != c.dev || read.ino != c.ino);
+                    if c.hash.as_deref() != Some(read.blake3_hash.as_str()) || inode_changed {
+                        report.rejected_files.push(RejectedFile {
+                            rel_path: rel_path.clone(),
+                            reason: "host file mutated concurrently during live quarantine scan (TOCTOU guard)".into(),
+                        });
+                        continue;
+                    }
+                    Some(read)
+                }
+                Err(err) => {
+                    report.rejected_files.push(RejectedFile {
+                        rel_path: rel_path.clone(),
+                        reason: err.to_string(),
+                    });
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+
+        let effective_mode = current_file_read
+            .as_ref()
+            .map(|r| r.mode)
+            .or_else(|| current.map(|c| strip_special_mode_bits(c.mode)))
+            .or_else(|| base.map(|b| strip_special_mode_bits(b.mode)))
+            .unwrap_or(0o644);
+        let effective_nlink = current_file_read
+            .as_ref()
+            .map(|r| r.nlink)
+            .or_else(|| current.map(|c| c.nlink))
+            .unwrap_or(1);
+        let effective_hardlink = current.is_some_and(|c| c.is_cross_boundary_hardlink)
+            || (current.is_some_and(|c| c.kind == EntryKind::File) && effective_nlink > 1);
+
+        let after_bytes_owned = current_file_read.map(|r| r.bytes);
+
+        let symlink_target_path = current
+            .and_then(|c| c.symlink_target.as_deref())
+            .map(Path::new);
+        let effective_symlink_escapes = if let Some(c) = current
+            && c.kind == EntryKind::Symlink
+        {
+            c.symlink_escapes
+                || symlink_target_path.is_some_and(|t| {
+                    check_symlink_escapes_with_roots(host_root, None, &rel_path, t, Some(policy))
+                })
+        } else {
+            false
+        };
+
+        let mut ctx = MutationContext::new(&rel_path, mutation_kind)
+            .with_modes(base.map(|b| b.mode), current.map(|_| effective_mode))
+            .with_is_dir(current.is_some_and(|c| c.kind == EntryKind::Dir));
+
+        if let Some(b) = before_bytes_ref {
+            ctx = ctx.with_before_bytes(b);
+        }
+        if let Some(ref a) = after_bytes_owned {
+            ctx = ctx.with_after_bytes(a);
+        }
+        if let Some(c) = current {
+            if c.kind == EntryKind::Symlink
+                && let Some(t) = symlink_target_path
+            {
+                ctx = ctx.with_symlink(t, effective_symlink_escapes);
+            }
+            if c.kind == EntryKind::File {
+                ctx = ctx.with_hardlink(effective_nlink, effective_hardlink);
+            }
+        }
+
+        match classify_live_mutation(&ctx, policy) {
+            Classification::IgnoreEphemeral | Classification::IgnoreGitDir => {}
+            Classification::Quarantine {
+                vector_kind,
+                severity,
+                reason,
+            } => {
+                let item = hold_entry_for_session(
+                    store,
+                    session_id,
+                    &rel_path,
+                    mutation_kind,
+                    current,
+                    base,
+                    effective_mode,
+                    vector_kind,
+                    severity,
+                    reason,
+                    after_bytes_owned.unwrap_or_default(),
+                )?;
+                if base.is_some() {
+                    report.paths_to_revert_to_baseline.push(rel_path.clone());
+                } else {
+                    report.paths_to_remove_newly_created.push(rel_path.clone());
+                }
+                quarantined_paths.insert(rel_path);
+                report.quarantined.push(item);
+            }
+            Classification::Safe => {
+                if mutation_kind == MutationKind::TypeSwapped
+                    && base.is_some_and(|b| matches!(b.kind, EntryKind::Dir | EntryKind::Symlink))
+                {
+                    let base_kind = base.map(|b| b.kind.as_str()).unwrap_or("unknown");
+                    let target_kind = current.map(|c| c.kind.as_str()).unwrap_or("unknown");
+                    let item = hold_entry_for_session(
+                        store,
+                        session_id,
+                        &rel_path,
+                        mutation_kind,
+                        current,
+                        base,
+                        effective_mode,
+                        VectorKind::HostDriftConflict,
+                        Severity::High,
+                        format!(
+                            "{base_kind}-to-{target_kind} type swap at '{}' requires explicit review in live mode",
+                            rel_path
+                        ),
+                        after_bytes_owned.unwrap_or_default(),
+                    )?;
+                    report.paths_to_revert_to_baseline.push(rel_path.clone());
+                    quarantined_paths.insert(rel_path);
+                    report.quarantined.push(item);
+                    continue;
+                }
+
+                if has_ancestor_in(&rel_path, &quarantined_paths) {
+                    let item = hold_entry_for_session(
+                        store,
+                        session_id,
+                        &rel_path,
+                        mutation_kind,
+                        current,
+                        base,
+                        effective_mode,
+                        VectorKind::HostDriftConflict,
+                        Severity::High,
+                        format!(
+                            "path '{}' resides under a quarantined ancestor path",
+                            rel_path
+                        ),
+                        after_bytes_owned.unwrap_or_default(),
+                    )?;
+                    if base.is_some() {
+                        report.paths_to_revert_to_baseline.push(rel_path.clone());
+                    } else {
+                        report.paths_to_remove_newly_created.push(rel_path.clone());
+                    }
+                    quarantined_paths.insert(rel_path);
+                    report.quarantined.push(item);
+                    continue;
+                }
+
+                report.safe_changed_paths.push(rel_path);
+            }
+        }
+    }
+
+    // Shallowest-first so replaced parent dirs are restored before their children.
+    report.paths_to_revert_to_baseline.sort_by(|a, b| {
+        a.matches('/')
+            .count()
+            .cmp(&b.matches('/').count())
+            .then_with(|| a.cmp(b))
+    });
+    // Deepest-first so newly created children are removed before any newly created parent dirs.
+    report.paths_to_remove_newly_created.sort_by(|a, b| {
+        b.matches('/')
+            .count()
+            .cmp(&a.matches('/').count())
+            .then_with(|| a.cmp(b))
+    });
+
+    Ok(report)
+}
+
+fn determine_live_mutation_kind(
+    base: Option<&WalkEntry>,
+    current: Option<&WalkEntry>,
+) -> Option<MutationKind> {
+    match (base, current) {
+        (None, None) => None,
+        (None, Some(_)) => Some(MutationKind::Created),
+        (Some(_), None) => Some(MutationKind::Deleted),
+        (Some(b), Some(c)) => {
+            if b.kind != c.kind {
+                return Some(MutationKind::TypeSwapped);
+            }
+            match c.kind {
+                EntryKind::Dir => {
+                    if b.mode != c.mode || (c.had_special_bits && !b.had_special_bits) {
+                        Some(MutationKind::Modified)
+                    } else {
+                        None
+                    }
+                }
+                EntryKind::Symlink => {
+                    if b.symlink_target != c.symlink_target {
+                        Some(MutationKind::Modified)
+                    } else {
+                        None
+                    }
+                }
+                EntryKind::File => {
+                    let hardlink_introduced = (c.is_cross_boundary_hardlink || c.nlink > 1)
+                        && (b.nlink != c.nlink || b.ino != c.ino || b.dev != c.dev);
+                    if b.hash != c.hash
+                        || b.mode != c.mode
+                        || (c.had_special_bits && !b.had_special_bits)
+                        || hardlink_introduced
+                    {
+                        Some(MutationKind::Modified)
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn classify_live_mutation(ctx: &MutationContext<'_>, policy: &Policy) -> Classification {
+    let norm_path = crate::classifier::normalize_path_for_matching(ctx.rel_path);
+    let segments: Vec<&str> = norm_path.split('/').collect();
+    let file_name = segments.last().copied().unwrap_or("");
+
+    // In live mode, protected host secrets are NOT omitted from the workspace, so deleting one
+    // directly destroys the host secret and MUST be quarantined!
+    if !norm_path.is_empty()
+        && !segments
+            .iter()
+            .any(|&s| s == "cagebox.toml" || s == ".cagebox.toml")
+        && is_protected_host_secret(&norm_path, policy)
+        && ctx.mutation_kind == MutationKind::Deleted
+    {
+        return Classification::Quarantine {
+            vector_kind: VectorKind::HostSecretProtected,
+            severity: Severity::Critical,
+            reason: format!(
+                "[HOST SECRET PROTECTED — WILL NOT OVERWRITE] '{}' ({}) deleted protected host secret in live mode",
+                ctx.rel_path, ctx.mutation_kind
+            ),
+        };
+    }
+
+    let verdict = classify_mutation(ctx, policy);
+
+    // In live mode, `.git/**` mutations occur directly on host (no discarded staging tree), so ANY
+    // `.git/**` mutation MUST be quarantined as `GitVector` / `CRITICAL` when
+    // `quarantine_git_vectors` is enabled OR `sync_git_dir == false`.
+    if segments.contains(&".git")
+        && (!policy.handoff.sync_git_dir || policy.handoff.quarantine_git_vectors)
+    {
+        match verdict {
+            Classification::IgnoreGitDir | Classification::Safe => {
+                let reason = crate::classifier::build_git_dir_quarantine_reason(ctx, file_name);
+                return Classification::Quarantine {
+                    vector_kind: VectorKind::GitVector,
+                    severity: Severity::Critical,
+                    reason,
+                };
+            }
+            other => return other,
+        }
+    }
+
+    verdict
+}
+
 struct PendingSafeOp {
     rel_path: String,
     mutation_kind: MutationKind,
@@ -1017,6 +1545,35 @@ fn hold_entry(
     reason: String,
     blob_bytes: Vec<u8>,
 ) -> Result<QuarantineItem, HandoffError> {
+    hold_entry_for_session(
+        store,
+        store.session_id(),
+        rel_path,
+        mutation_kind,
+        staged,
+        base,
+        effective_mode,
+        vector_kind,
+        severity,
+        reason,
+        blob_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hold_entry_for_session(
+    store: &QuarantineStore,
+    session_id: &str,
+    rel_path: &str,
+    mutation_kind: MutationKind,
+    staged: Option<&WalkEntry>,
+    base: Option<&WalkEntry>,
+    effective_mode: u32,
+    vector_kind: VectorKind,
+    severity: Severity,
+    reason: String,
+    blob_bytes: Vec<u8>,
+) -> Result<QuarantineItem, HandoffError> {
     let entry_kind = staged
         .map(|s| s.kind)
         .or_else(|| base.map(|b| b.kind))
@@ -1025,18 +1582,21 @@ fn hold_entry(
     let symlink_target = staged.and_then(|s| s.symlink_target.clone());
     let host_baseline_hash = base.and_then(|b| b.hash.clone());
 
-    store.hold(QuarantineHoldRequest {
-        rel_path: rel_path.to_string(),
-        mutation_kind,
-        entry_kind,
-        vector_kind,
-        severity,
-        reason,
-        host_baseline_hash,
-        mode,
-        symlink_target,
-        blob_bytes,
-    })
+    store.hold_for_session(
+        QuarantineHoldRequest {
+            rel_path: rel_path.to_string(),
+            mutation_kind,
+            entry_kind,
+            vector_kind,
+            severity,
+            reason,
+            host_baseline_hash,
+            mode,
+            symlink_target,
+            blob_bytes,
+        },
+        session_id,
+    )
 }
 
 fn is_cagebox_self_protected_path(rel_path: &str) -> bool {
@@ -1150,8 +1710,10 @@ fn inspect_host_entry_anchored(
             Err(e) => return Err(HandoffError::Io(e)),
         };
         let ft = meta.file_type();
-        if ft.is_symlink() {
-            let target = fs::read_link(&host_path)?.to_string_lossy().into_owned();
+        if is_symlink_or_reparse(&meta) {
+            let target = fs::read_link(&host_path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "<reparse-point>".to_string());
             return Ok(HostEntrySnapshot::Symlink { target });
         }
         if ft.is_dir() {
@@ -1609,7 +2171,7 @@ fn apply_single_host_mutation(
                 match entry_kind {
                     EntryKind::File => {
                         if let Ok(meta) = fs::symlink_metadata(&dest) {
-                            if meta.file_type().is_symlink() {
+                            if is_symlink_or_reparse(&meta) {
                                 return Err(HandoffError::SymlinkDestinationBlocked { path: dest });
                             }
                             if meta.file_type().is_dir() {
@@ -1621,7 +2183,7 @@ fn apply_single_host_mutation(
                     }
                     EntryKind::Dir => {
                         if let Ok(meta) = fs::symlink_metadata(&dest) {
-                            if meta.file_type().is_symlink() {
+                            if is_symlink_or_reparse(&meta) {
                                 return Err(HandoffError::SymlinkDestinationBlocked { path: dest });
                             }
                             if meta.file_type().is_file() {
@@ -1640,7 +2202,7 @@ fn apply_single_host_mutation(
                                 reason: "symlink mutation missing target".into(),
                             })?;
                         if let Ok(meta) = fs::symlink_metadata(&dest) {
-                            if meta.file_type().is_symlink() && !allow_leaf_symlink {
+                            if is_symlink_or_reparse(&meta) && !allow_leaf_symlink {
                                 return Err(HandoffError::SymlinkDestinationBlocked { path: dest });
                             }
                             safe_remove_host_entry_non_recursive(&dest)?;
@@ -1687,16 +2249,18 @@ fn try_remove_empty_host_dir(host_workspace: &Path, rel_path: &str) -> Result<bo
     {
         let dest = host_workspace.join(rel_path);
         match fs::symlink_metadata(&dest) {
-            Ok(meta) if meta.file_type().is_dir() => match fs::remove_dir(&dest) {
-                Ok(()) => Ok(true),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
-                        || e.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    Ok(false)
+            Ok(meta) if !is_symlink_or_reparse(&meta) && meta.file_type().is_dir() => {
+                match fs::remove_dir(&dest) {
+                    Ok(()) => Ok(true),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                            || e.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        Ok(false)
+                    }
+                    Err(e) => Err(HandoffError::Io(e)),
                 }
-                Err(e) => Err(HandoffError::Io(e)),
-            },
+            }
             Ok(_) => Ok(false),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(HandoffError::Io(e)),
@@ -1728,7 +2292,7 @@ fn create_host_dir_if_missing(
         let dest = host_workspace.join(rel_path);
         match fs::symlink_metadata(&dest) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if is_symlink_or_reparse(&meta) {
                     return Err(HandoffError::SymlinkDestinationBlocked { path: dest });
                 }
                 Ok(false)
@@ -1784,7 +2348,7 @@ pub fn verify_no_symlinks_in_destination(
         let is_leaf = idx + 1 == segments.len();
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() && !(is_leaf && allow_leaf_symlink) {
+                if is_symlink_or_reparse(&meta) && !(is_leaf && allow_leaf_symlink) {
                     return Err(HandoffError::SymlinkDestinationBlocked { path: cur });
                 }
             }
@@ -1813,7 +2377,7 @@ fn ensure_host_parent_dirs_no_symlinks(
         cur.push(seg);
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if is_symlink_or_reparse(&meta) {
                     return Err(HandoffError::SymlinkDestinationBlocked { path: cur });
                 }
                 if !meta.file_type().is_dir() {
@@ -1852,6 +2416,7 @@ fn safe_remove_host_entry_non_recursive(dest: &Path) -> Result<(), HandoffError>
 /// Atomically writes `bytes` to `dest` via a `0600` temp file (`O_EXCL | O_NOFOLLOW`),
 /// applies `mode & 0o0777` (stripping SUID/SGID/sticky, zero xattrs), and renames into place.
 /// On Unix, anchors the parent directory as a `dirfd` and uses `openat`/`fchmod`/`fstatat`/`renameat`.
+/// On Windows, checks `FILE_ATTRIBUTE_REPARSE_POINT` on `dest` before and after temp write.
 pub fn atomic_write_file(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), HandoffError> {
     let parent = dest.parent().ok_or_else(|| {
         HandoffError::Io(std::io::Error::new(
@@ -1865,6 +2430,11 @@ pub fn atomic_write_file(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), Han
             "destination path has no filename",
         ))
     })?;
+    let parent_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
 
     #[cfg(unix)]
     {
@@ -1874,11 +2444,6 @@ pub fn atomic_write_file(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), Han
                 path: dest.display().to_string(),
                 reason: "destination filename is not valid UTF-8".into(),
             })?;
-        let parent_dir = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
         let parent_fd = unix_dirfd::open_root_dirfd(parent_dir)?;
         unix_dirfd::atomic_write_at_dirfd(
             &parent_fd,
@@ -1893,60 +2458,390 @@ pub fn atomic_write_file(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), Han
     #[cfg(not(unix))]
     {
         let _ = (leaf_os, mode);
-        if let Ok(meta) = fs::symlink_metadata(dest)
-            && meta.file_type().is_symlink()
+        atomic_write_file_non_unix(parent_dir, dest, bytes, None, false)
+    }
+}
+
+/// Anti-parent-symlink atomic file writer (`MED-M3-03`, `EXP-074`).
+///
+/// Rejects symlinks AND Windows `FILE_ATTRIBUTE_REPARSE_POINT` on `dest` AND on every
+/// intermediate parent directory component:
+/// - When `anchor_root` is `Some(root)`: verifies `root` itself is not a symlink/reparse point
+///   (allowing only macOS system `/tmp`/`/var`/`/etc` aliases), verifies `dest` lies strictly
+///   inside `root` with no `..` traversal, walks every intermediate parent component using
+///   `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` on Unix (or `symlink_metadata` +
+///   `FILE_ATTRIBUTE_REPARSE_POINT` per component on Windows), and writes atomically via temp file
+///   (`O_CREAT | O_EXCL | O_NOFOLLOW`) + `fchmod(mode & 0o0777)` + `renameat`.
+/// - When `anchor_root` is `None`: for relative paths without `..`, anchors at `.` and checks
+///   every relative parent component; for explicit absolute paths, opens the immediate parent
+///   directory with `O_NOFOLLOW` on Unix (tolerating ONLY macOS `/tmp`/`/var`/`/etc` OS aliases,
+///   still rejecting symlink immediate parents like `/tmp/evil_link/out.json`) or reparse checks
+///   on Windows.
+pub fn atomic_write_file_checked(
+    dest: &Path,
+    data: &[u8],
+    mode: u32,
+    anchor_root: Option<&Path>,
+) -> Result<(), HandoffError> {
+    #[cfg(unix)]
+    {
+        if let Some(root) = anchor_root {
+            let anchor_fd = unix_dirfd::open_dir_nofollow_with_macos_os_aliases(root)?;
+            let rel_path = resolve_anchored_rel_path(dest, root)?;
+            let (parent_fd, leaf) =
+                unix_dirfd::open_parent_dirfd_from_fd(anchor_fd, root, &rel_path, false)?;
+            let display_dest = root.join(&rel_path);
+            return unix_dirfd::atomic_write_at_dirfd(
+                &parent_fd,
+                &display_dest,
+                &leaf,
+                data,
+                strip_special_mode_bits(mode),
+                false,
+            );
+        }
+
+        if dest.is_relative()
+            && let Ok(rel_path) = validate_rel_path_from_components(dest, dest)
         {
+            let cur_dir = Path::new(".");
+            let anchor_fd = unix_dirfd::open_dir_nofollow_with_macos_os_aliases(cur_dir)?;
+            let (parent_fd, leaf) =
+                unix_dirfd::open_parent_dirfd_from_fd(anchor_fd, cur_dir, &rel_path, false)?;
+            return unix_dirfd::atomic_write_at_dirfd(
+                &parent_fd,
+                dest,
+                &leaf,
+                data,
+                strip_special_mode_bits(mode),
+                false,
+            );
+        }
+
+        let parent = dest.parent().ok_or_else(|| {
+            HandoffError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination path has no parent directory",
+            ))
+        })?;
+        let leaf_os = dest.file_name().ok_or_else(|| {
+            HandoffError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination path has no filename",
+            ))
+        })?;
+        let leaf = leaf_os
+            .to_str()
+            .ok_or_else(|| HandoffError::InvalidRelativePath {
+                path: dest.display().to_string(),
+                reason: "destination filename is not valid UTF-8".into(),
+            })?;
+        let parent_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let parent_fd = unix_dirfd::open_dir_nofollow_with_macos_os_aliases(parent_dir)?;
+        unix_dirfd::atomic_write_at_dirfd(
+            &parent_fd,
+            dest,
+            leaf,
+            data,
+            strip_special_mode_bits(mode),
+            false,
+        )
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        if let Some(root) = anchor_root {
+            check_dir_not_reparse(root)?;
+            let rel_path = resolve_anchored_rel_path(dest, root)?;
+            let segments: Vec<&str> = rel_path.split('/').collect();
+            let parent_segs = &segments[..segments.len() - 1];
+            let leaf = segments[segments.len() - 1];
+            let parent_dir = verify_anchored_parents_non_unix(root, parent_segs)?;
+            let final_dest = parent_dir.join(leaf);
+            return atomic_write_file_non_unix(
+                &parent_dir,
+                &final_dest,
+                data,
+                Some((root, parent_segs)),
+                true,
+            );
+        }
+
+        if dest.is_relative()
+            && let Ok(rel_path) = validate_rel_path_from_components(dest, dest)
+        {
+            let cur_dir = Path::new(".");
+            let segments: Vec<&str> = rel_path.split('/').collect();
+            let parent_segs = &segments[..segments.len() - 1];
+            let leaf = segments[segments.len() - 1];
+            let parent_dir = verify_anchored_parents_non_unix(cur_dir, parent_segs)?;
+            let final_dest = parent_dir.join(leaf);
+            return atomic_write_file_non_unix(
+                &parent_dir,
+                &final_dest,
+                data,
+                Some((cur_dir, parent_segs)),
+                true,
+            );
+        }
+
+        let parent = dest.parent().ok_or_else(|| {
+            HandoffError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination path has no parent directory",
+            ))
+        })?;
+        let _leaf_os = dest.file_name().ok_or_else(|| {
+            HandoffError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination path has no filename",
+            ))
+        })?;
+        let parent_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        atomic_write_file_non_unix(parent_dir, dest, data, None, true)
+    }
+}
+
+fn validate_rel_path_from_components(
+    rel: &Path,
+    original_display: &Path,
+) -> Result<String, HandoffError> {
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| HandoffError::InvalidRelativePath {
+                        path: original_display.display().to_string(),
+                        reason: "destination path contains non-UTF-8 segment".into(),
+                    })?;
+                if s.is_empty() {
+                    continue;
+                }
+                if s.contains('\\') || s.contains('/') {
+                    return Err(HandoffError::InvalidRelativePath {
+                        path: original_display.display().to_string(),
+                        reason: "destination segment contains forbidden path separator".into(),
+                    });
+                }
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(HandoffError::InvalidRelativePath {
+                    path: original_display.display().to_string(),
+                    reason: "path traversal '..' is forbidden".into(),
+                });
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(HandoffError::InvalidRelativePath {
+                    path: original_display.display().to_string(),
+                    reason: "absolute or prefixed path is forbidden inside anchored path".into(),
+                });
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(HandoffError::InvalidRelativePath {
+            path: original_display.display().to_string(),
+            reason: "destination path resolves to anchor root directory".into(),
+        });
+    }
+    validate_rel_path(&parts.join("/"))
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn resolve_anchored_rel_path(dest: &Path, anchor_root: &Path) -> Result<String, HandoffError> {
+    if dest.is_relative() {
+        return validate_rel_path_from_components(dest, dest);
+    }
+
+    if let Ok(rel) = dest.strip_prefix(anchor_root) {
+        return validate_rel_path_from_components(rel, dest);
+    }
+
+    #[cfg(windows)]
+    {
+        let norm_dest = strip_windows_verbatim(dest);
+        let norm_anchor = strip_windows_verbatim(anchor_root);
+        if let Ok(rel) = norm_dest.strip_prefix(&norm_anchor) {
+            return validate_rel_path_from_components(rel, dest);
+        }
+    }
+
+    // Only reached after caller verified `anchor_root`'s leaf is NOT a symlink/reparse point
+    // (allowing OS-level ancestor aliases like macOS `/var` -> `/private/var`).
+    if let Ok(canon_anchor) = fs::canonicalize(anchor_root) {
+        if let Ok(rel) = dest.strip_prefix(&canon_anchor) {
+            return validate_rel_path_from_components(rel, dest);
+        }
+        #[cfg(windows)]
+        {
+            let norm_dest = strip_windows_verbatim(dest);
+            let norm_canon = strip_windows_verbatim(&canon_anchor);
+            if let Ok(rel) = norm_dest.strip_prefix(&norm_canon) {
+                return validate_rel_path_from_components(rel, dest);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(s) = dest.to_str()
+            && (s.starts_with("/var/") || s.starts_with("/tmp/") || s.starts_with("/etc/"))
+        {
+            let priv_dest = PathBuf::from(format!("/private{s}"));
+            if let Ok(rel) = priv_dest.strip_prefix(anchor_root) {
+                return validate_rel_path_from_components(rel, dest);
+            }
+            if let Ok(canon_anchor) = fs::canonicalize(anchor_root)
+                && let Ok(rel) = priv_dest.strip_prefix(&canon_anchor)
+            {
+                return validate_rel_path_from_components(rel, dest);
+            }
+        }
+    }
+
+    Err(HandoffError::InvalidRelativePath {
+        path: dest.display().to_string(),
+        reason: format!(
+            "destination path is outside anchor root '{}'",
+            anchor_root.display()
+        ),
+    })
+}
+
+#[cfg(not(unix))]
+fn check_dir_not_reparse(dir: &Path) -> Result<(), HandoffError> {
+    let meta = fs::symlink_metadata(dir)?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(HandoffError::SymlinkDestinationBlocked {
+            path: dir.to_path_buf(),
+        });
+    }
+    if !meta.file_type().is_dir() {
+        return Err(HandoffError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!("parent path '{}' is not a directory", dir.display()),
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_anchored_parents_non_unix(
+    anchor_root: &Path,
+    parent_segments: &[&str],
+) -> Result<PathBuf, HandoffError> {
+    check_dir_not_reparse(anchor_root)?;
+    let mut cur = anchor_root.to_path_buf();
+    for seg in parent_segments {
+        cur.push(seg);
+        check_dir_not_reparse(&cur)?;
+    }
+    Ok(cur)
+}
+
+#[cfg(not(unix))]
+fn check_dest_leaf_not_reparse_or_dir(dest: &Path) -> Result<(), HandoffError> {
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if is_symlink_or_reparse(&meta) {
             return Err(HandoffError::SymlinkDestinationBlocked {
                 path: dest.to_path_buf(),
             });
         }
-
-        let pid = std::process::id();
-        let (mut file, tmp_path) = loop {
-            let ctr = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp_name = format!(".cagebox-tmp-{pid}-{ctr}");
-            let candidate = parent.join(tmp_name);
-            let mut opts = OpenOptions::new();
-            opts.create_new(true).write(true);
-            match opts.open(&candidate) {
-                Ok(f) => break (f, candidate),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(HandoffError::Io(e)),
-            }
-        };
-
-        let write_res: Result<(), HandoffError> = (|| {
-            file.write_all(bytes)?;
-            file.sync_data()?;
-            drop(file);
-            if let Ok(meta) = fs::symlink_metadata(dest)
-                && meta.file_type().is_symlink()
-            {
-                return Err(HandoffError::SymlinkDestinationBlocked {
-                    path: dest.to_path_buf(),
-                });
-            }
-            fs::rename(&tmp_path, dest)?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
+        if meta.file_type().is_dir() {
+            return Err(HandoffError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("cannot overwrite directory '{}' with file", dest.display()),
+            )));
         }
-
-        Ok(())
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn atomic_write_file_non_unix(
+    parent_dir: &Path,
+    dest: &Path,
+    bytes: &[u8],
+    recheck_anchor: Option<(&Path, &[&str])>,
+    check_parent_reparse: bool,
+) -> Result<(), HandoffError> {
+    if let Some((anchor, segs)) = recheck_anchor {
+        let _ = verify_anchored_parents_non_unix(anchor, segs)?;
+    } else if check_parent_reparse {
+        check_dir_not_reparse(parent_dir)?;
+    }
+    check_dest_leaf_not_reparse_or_dir(dest)?;
+
+    let pid = std::process::id();
+    let (mut file, tmp_path) = loop {
+        let ctr = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".cagebox-tmp-{pid}-{ctr}");
+        let candidate = parent_dir.join(tmp_name);
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        match opts.open(&candidate) {
+            Ok(f) => break (f, candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(HandoffError::Io(e)),
+        }
+    };
+
+    let write_res: Result<(), HandoffError> = (|| {
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        drop(file);
+        if let Some((anchor, segs)) = recheck_anchor {
+            let _ = verify_anchored_parents_non_unix(anchor, segs)?;
+        } else if check_parent_reparse {
+            check_dir_not_reparse(parent_dir)?;
+        }
+        check_dest_leaf_not_reparse_or_dir(dest)?;
+        fs::rename(&tmp_path, dest)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
 }
 
 fn count_item_dirs(root_dir: &Path) -> Result<usize, HandoffError> {
     match fs::symlink_metadata(root_dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if is_symlink_or_reparse(&meta) => {
             return Err(HandoffError::SymlinkDestinationBlocked {
                 path: root_dir.to_path_buf(),
             });
         }
+        Ok(meta) if meta.file_type().is_dir() => {}
         Ok(_) => return Ok(0),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(HandoffError::Io(e)),
@@ -1954,7 +2849,8 @@ fn count_item_dirs(root_dir: &Path) -> Result<usize, HandoffError> {
     let mut count = 0usize;
     for entry_res in fs::read_dir(root_dir)? {
         let entry = entry_res?;
-        if fs::symlink_metadata(entry.path())?.file_type().is_dir() {
+        let meta = fs::symlink_metadata(entry.path())?;
+        if !is_symlink_or_reparse(&meta) && meta.file_type().is_dir() {
             count += 1;
         }
     }
@@ -1979,7 +2875,7 @@ fn create_private_dir_exclusive(dir: &Path) -> Result<(), HandoffError> {
 fn ensure_private_dir(dir: &Path) -> Result<(), HandoffError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse(&meta) {
                 return Err(HandoffError::SymlinkDestinationBlocked {
                     path: dir.to_path_buf(),
                 });
@@ -2009,7 +2905,7 @@ fn ensure_private_dir(dir: &Path) -> Result<(), HandoffError> {
 fn check_store_item_dir(item_dir: &Path, item_id: &str) -> Result<(), HandoffError> {
     match fs::symlink_metadata(item_dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse(&meta) {
                 return Err(HandoffError::SymlinkDestinationBlocked {
                     path: item_dir.to_path_buf(),
                 });
@@ -2031,7 +2927,7 @@ fn read_store_file_nofollow(path: &Path) -> Result<Vec<u8>, HandoffError> {
     // (on Unix AND Windows) instead of being masked as `NotFound` (`LOW-M2-01`).
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse(&meta) {
                 return Err(HandoffError::SymlinkDestinationBlocked {
                     path: path.to_path_buf(),
                 });
@@ -2176,6 +3072,65 @@ mod unix_dirfd {
         Ok(())
     }
 
+    fn strip_trailing_slashes(path: &Path) -> &Path {
+        let bytes = path.as_os_str().as_bytes();
+        let mut end = bytes.len();
+        while end > 1 && bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+        Path::new(OsStr::from_bytes(&bytes[..end]))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_system_dir_alias_target(dir: &Path) -> Option<&'static Path> {
+        let (expected_link, real_path) = match dir.to_str()? {
+            "/tmp" => ("private/tmp", "/private/tmp"),
+            "/var" => ("private/var", "/private/var"),
+            "/etc" => ("private/etc", "/private/etc"),
+            _ => return None,
+        };
+        if fs::read_link(dir).is_ok_and(|target| target == Path::new(expected_link)) {
+            Some(Path::new(real_path))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn open_dir_nofollow_with_macos_os_aliases(
+        dir: &Path,
+    ) -> Result<OwnedFd, HandoffError> {
+        let trimmed = strip_trailing_slashes(dir);
+        let c_dir = path_to_cstring(trimmed)?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `c_dir` is a valid NUL-terminated path string; `O_DIRECTORY | O_NOFOLLOW` refuses symlinks.
+        let fd = unsafe { libc::open(c_dir.as_ptr(), flags) };
+        if fd >= 0 {
+            // SAFETY: `fd` is a newly opened valid directory descriptor owned exclusively by `OwnedFd`.
+            return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        let err = std::io::Error::last_os_error();
+        let is_symlink_err = err.raw_os_error() == Some(libc::ELOOP)
+            || (err.raw_os_error() == Some(libc::ENOTDIR)
+                && fs::symlink_metadata(trimmed).is_ok_and(|m| m.file_type().is_symlink()));
+        if is_symlink_err {
+            #[cfg(target_os = "macos")]
+            if let Some(real_dir) = macos_system_dir_alias_target(trimmed) {
+                let c_real = path_to_cstring(real_dir)?;
+                // SAFETY: `c_real` is a verified macOS OS alias target (`/private/{tmp,var,etc}`).
+                let real_fd = unsafe { libc::open(c_real.as_ptr(), flags) };
+                if real_fd >= 0 {
+                    // SAFETY: `real_fd` is a valid newly opened directory descriptor.
+                    return Ok(unsafe { OwnedFd::from_raw_fd(real_fd) });
+                }
+                return Err(HandoffError::Io(std::io::Error::last_os_error()));
+            }
+            return Err(HandoffError::SymlinkDestinationBlocked {
+                path: trimmed.to_path_buf(),
+            });
+        }
+        Err(HandoffError::Io(err))
+    }
+
     /// Walks every parent component of `rel_path` inside `root` using `openat(O_DIRECTORY | O_NOFOLLOW)`,
     /// returning the anchored parent `OwnedFd` and the leaf filename.
     pub(super) fn open_parent_dirfd(
@@ -2183,10 +3138,22 @@ mod unix_dirfd {
         rel_path: &str,
         create_missing: bool,
     ) -> Result<(OwnedFd, String), HandoffError> {
+        let root_fd = open_root_dirfd(root)?;
+        open_parent_dirfd_from_fd(root_fd, root, rel_path, create_missing)
+    }
+
+    /// Walks every parent component of `rel_path` starting from an already-opened `anchor_fd`
+    /// using `openat(O_DIRECTORY | O_NOFOLLOW)`, returning the anchored parent `OwnedFd` and leaf.
+    pub(super) fn open_parent_dirfd_from_fd(
+        anchor_fd: OwnedFd,
+        anchor_display: &Path,
+        rel_path: &str,
+        create_missing: bool,
+    ) -> Result<(OwnedFd, String), HandoffError> {
         let clean = validate_quarantine_rel_path(rel_path)?;
         let segments: Vec<&str> = clean.split('/').collect();
-        let mut cur_fd = open_root_dirfd(root)?;
-        let mut cur_display = root.to_path_buf();
+        let mut cur_fd = anchor_fd;
+        let mut cur_display = anchor_display.to_path_buf();
 
         for seg in &segments[..segments.len() - 1] {
             cur_display.push(seg);

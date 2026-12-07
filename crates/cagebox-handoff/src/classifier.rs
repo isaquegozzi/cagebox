@@ -607,7 +607,10 @@ pub fn classify_mutation(ctx: &MutationContext<'_>, policy: &Policy) -> Classifi
     Classification::Safe
 }
 
-fn build_git_dir_quarantine_reason(ctx: &MutationContext<'_>, norm_file_name: &str) -> String {
+pub(crate) fn build_git_dir_quarantine_reason(
+    ctx: &MutationContext<'_>,
+    norm_file_name: &str,
+) -> String {
     let is_git_config = norm_file_name == "config" || norm_file_name.starts_with("config.");
     if is_git_config && let Some(bytes) = ctx.after_bytes {
         match std::str::from_utf8(bytes) {

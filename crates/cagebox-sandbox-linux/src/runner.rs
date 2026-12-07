@@ -1,3 +1,4 @@
+use crate::child_util::ControlExitGuard;
 use crate::error::LinuxSandboxError;
 use crate::probe::{LinuxCapabilities, probe_capabilities};
 use crate::pty::{PtyPair, stdin_is_tty};
@@ -15,6 +16,9 @@ pub fn run_sandboxed(
     options: LinuxSandboxOptions,
     proxy_sink: Option<ProxyEventSink>,
 ) -> Result<SandboxOutcome, LinuxSandboxError> {
+    // Guarantee `mark_exited()` even if pre-flight checks or PTY setup return early.
+    let _control_guard = ControlExitGuard::new(options.control.as_ref());
+
     // Hardening: prevent same-UID sandboxed processes (or children) from reading
     // `/proc/<supervisor>/mem` or `/proc/<supervisor>/environ` or attaching `ptrace`.
     // SAFETY: `PR_SET_DUMPABLE` takes integer arguments only.
@@ -109,11 +113,25 @@ pub fn run_sandboxed(
 
     let (exit_code, tier2_proxy_port) = match selected_tier {
         EnforcementTier::LinuxTier1 => {
-            let code = tier1::run_tier1(spec, effective_abi, pty, resolver, proxy_sink)?;
+            let code = tier1::run_tier1(
+                spec,
+                effective_abi,
+                pty,
+                resolver,
+                proxy_sink,
+                options.control.as_ref(),
+            )?;
             (code, None)
         }
         EnforcementTier::LinuxTier2 => {
-            let (code, port) = tier2::run_tier2(spec, effective_abi, pty, resolver, proxy_sink)?;
+            let (code, port) = tier2::run_tier2(
+                spec,
+                effective_abi,
+                pty,
+                resolver,
+                proxy_sink,
+                options.control.as_ref(),
+            )?;
             (code, Some(port))
         }
         _ => return Err(LinuxSandboxError::UnsupportedOs),

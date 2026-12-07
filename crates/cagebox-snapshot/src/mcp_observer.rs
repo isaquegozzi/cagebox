@@ -96,14 +96,21 @@ pub fn parse_proc_stat_ppid(stat_content: &str) -> Option<(String, u32)> {
 /// Passively scans descendant processes of `root_pid` and returns any recognized MCP server
 /// child processes.
 ///
-/// On Linux this inspects `/proc`; on other platforms it safely returns an empty list.
+/// On Linux this inspects `/proc`; on macOS this queries `/bin/ps -axo pid=,ppid=,args=`;
+/// on other platforms (e.g. Windows, handled via Job Objects in `cagebox-cli`) it safely returns
+/// an empty list.
 pub fn scan_mcp_children(root_pid: u32) -> Vec<ObservedMcpProcess> {
     #[cfg(target_os = "linux")]
     {
         scan_mcp_children_linux(root_pid)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        scan_mcp_children_macos(root_pid)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = root_pid;
         Vec::new()
@@ -173,6 +180,93 @@ fn scan_mcp_children_linux(root_pid: u32) -> Vec<ObservedMcpProcess> {
                     name: comm.clone(),
                     argv,
                     observed_at: now.clone(),
+                });
+            }
+        }
+    }
+
+    observed.sort_by_key(|p| p.pid);
+    observed
+}
+
+#[cfg(target_os = "macos")]
+fn scan_mcp_children_macos(root_pid: u32) -> Vec<ObservedMcpProcess> {
+    use chrono::{SecondsFormat, Utc};
+    use std::process::Command;
+
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid=,args="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    collect_mcp_descendants_from_ps(root_pid, &stdout, &now)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_axo_line(line: &str) -> Option<(u32, u32, String, Vec<String>)> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (pid_str, rest) = trimmed.split_once(char::is_whitespace)?;
+    let pid = pid_str.parse::<u32>().ok()?;
+    let rest = rest.trim_start();
+    let (ppid_str, args_raw) = rest.split_once(char::is_whitespace)?;
+    let ppid = ppid_str.parse::<u32>().ok()?;
+    let argv: Vec<String> = args_raw.split_whitespace().map(String::from).collect();
+    if argv.is_empty() {
+        return None;
+    }
+    let name = argv[0].rsplit('/').next().unwrap_or(&argv[0]).to_string();
+    Some((pid, ppid, name, argv))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn collect_mcp_descendants_from_ps(
+    root_pid: u32,
+    ps_stdout: &str,
+    observed_at: &str,
+) -> Vec<ObservedMcpProcess> {
+    use std::collections::HashMap;
+
+    let mut children_by_ppid: HashMap<u32, Vec<(u32, String, Vec<String>)>> = HashMap::new();
+    for line in ps_stdout.lines() {
+        if let Some((pid, ppid, name, argv)) = parse_ps_axo_line(line) {
+            children_by_ppid
+                .entry(ppid)
+                .or_default()
+                .push((pid, name, argv));
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+
+    let mut observed = Vec::new();
+    while let Some(current_pid) = queue.pop_front() {
+        let Some(kids) = children_by_ppid.get(&current_pid) else {
+            continue;
+        };
+        for (child_pid, name, argv) in kids {
+            if !visited.insert(*child_pid) {
+                continue;
+            }
+            queue.push_back(*child_pid);
+            if is_mcp_server_argv(argv) {
+                observed.push(ObservedMcpProcess {
+                    pid: *child_pid,
+                    ppid: current_pid,
+                    name: name.clone(),
+                    argv: argv.clone(),
+                    observed_at: observed_at.to_string(),
                 });
             }
         }
@@ -264,5 +358,25 @@ mod tests {
         let (comm, ppid) = parse_proc_stat_ppid(line).unwrap();
         assert_eq!(comm, "my (weird) proc");
         assert_eq!(ppid, 1337);
+    }
+
+    #[test]
+    fn macos_ps_axo_parser_traverses_descendants_and_filters_mcp() {
+        let ps_output = "\
+    1     0 /sbin/launchd
+  100     1 /bin/sh -c agent
+  101   100 /usr/bin/git status
+  102   100 /usr/local/bin/npx -y @modelcontextprotocol/server-filesystem /workspace
+  103   102 /usr/local/bin/node /opt/mcp-server/index.js --stdio
+  999     1 /usr/local/bin/uvx mcp-server-unrelated
+";
+        let found = collect_mcp_descendants_from_ps(100, ps_output, "2026-12-06T00:00:00.000Z");
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].pid, 102);
+        assert_eq!(found[0].ppid, 100);
+        assert_eq!(found[0].name, "npx");
+        assert_eq!(found[1].pid, 103);
+        assert_eq!(found[1].ppid, 102);
+        assert_eq!(found[1].name, "node");
     }
 }

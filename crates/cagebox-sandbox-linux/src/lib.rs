@@ -34,7 +34,7 @@ pub use probe::{LinuxCapabilities, is_btrfs, probe_capabilities};
 #[cfg(target_os = "linux")]
 pub use runner::run_sandboxed;
 
-use cagebox_policy::{DnsResolver, EnforcementTier};
+use cagebox_policy::{ChildControlHandle, DnsResolver, EnforcementTier};
 use std::sync::Arc;
 
 /// Optional overrides controlling Linux sandbox execution (primarily for CI & Exploit-TDD tests).
@@ -49,6 +49,8 @@ pub struct LinuxSandboxOptions {
     pub force_pty: bool,
     /// Optional custom DNS resolver for the host Egress Proxy (defaults to `SystemDnsResolver`).
     pub dns_resolver: Option<Arc<dyn DnsResolver>>,
+    /// Optional live process-tree control handle (`SpiralWatcher` pause/abort & `McpObserver`).
+    pub control: Option<ChildControlHandle>,
 }
 
 impl std::fmt::Debug for LinuxSandboxOptions {
@@ -61,6 +63,7 @@ impl std::fmt::Debug for LinuxSandboxOptions {
                 "dns_resolver",
                 &self.dns_resolver.as_ref().map(|_| "<custom>"),
             )
+            .field("control", &self.control)
             .finish()
     }
 }

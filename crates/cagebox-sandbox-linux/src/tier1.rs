@@ -1,7 +1,8 @@
 use crate::child_util::{
-    ChildStage, PreparedCommand, PreparedEnv, close_stray_fds, collect_live_masked_files,
-    create_cloexec_pipe, ensure_fd_ge_3, path_to_cstring, read_stage_error,
-    stage_error_to_sandbox_error, wait_for_child_exit_code, write_stage_error,
+    ChildStage, ControlExitGuard, PreparedCommand, PreparedEnv, close_stray_fds,
+    collect_live_masked_files, create_cloexec_pipe, ensure_fd_ge_3, path_to_cstring,
+    read_stage_error, register_unix_child_safely, stage_error_to_sandbox_error,
+    wait_for_child_exit_code, write_stage_error,
 };
 use crate::error::LinuxSandboxError;
 use crate::landlock_rules::{PreparedLandlockPlan, apply_landlock_in_child, prepare_landlock_plan};
@@ -9,7 +10,8 @@ use crate::probe::last_errno;
 use crate::pty::{PtyPair, attach_pty_slave_in_child};
 use crate::seccomp::{CompiledSeccompFilter, SeccompConfig, compile_seccomp_filter};
 use cagebox_policy::{
-    DnsResolver, EgressProxy, EnforcementTier, IsolationMode, ProxyEventSink, SandboxSpec,
+    ChildControlHandle, DnsResolver, EgressProxy, EnforcementTier, IsolationMode, ProxyEventSink,
+    SandboxSpec,
 };
 use std::ffi::{CStr, CString};
 use std::net::TcpListener;
@@ -40,7 +42,10 @@ pub fn run_tier1(
     pty: Option<PtyPair>,
     resolver: Arc<dyn DnsResolver>,
     proxy_sink: Option<ProxyEventSink>,
+    control: Option<&ChildControlHandle>,
 ) -> Result<i32, LinuxSandboxError> {
+    let mut control_guard = ControlExitGuard::new(control);
+
     // 1. Pre-allocate ALL child data BEFORE `fork()` (zero heap allocations post-fork!).
     let cmd = PreparedCommand::prepare(spec)?;
     let mut env = PreparedEnv::prepare(&spec.env)?;
@@ -224,23 +229,47 @@ pub fn run_tier1(
         }
     };
 
-    // 6. Send 1-byte "K" ACK to Child 1 confirming the host proxy is now accepting.
+    // 6. Send 1-byte "K" ACK to Child 1 confirming the host proxy is now accepting, then receive
+    //    the host PID of Child 2 (PID 1 inside `CLONE_NEWPID`) so `ChildControlHandle` targets
+    //    the actual PID-namespace init and its dedicated PGID (NEVER the supervisor's PGID).
     let ok_ack = *b"K";
     // SAFETY: 1-byte stack buffer.
     let sent = unsafe { libc::send(sv[0], ok_ack.as_ptr().cast(), 1, libc::MSG_NOSIGNAL) };
-    unsafe {
-        libc::close(sv[0]);
-    }
     if sent != 1 {
-        proxy.stop();
         unsafe {
+            libc::close(sv[0]);
             libc::close(err_rd);
         }
+        proxy.stop();
         let _ = wait_for_child_exit_code(child1_pid);
         return Err(LinuxSandboxError::ScmRightsFailed(
             "failed to send proxy-ready ACK to Tier 1 bootstrap child".into(),
         ));
     }
+
+    let pid1_child = match recv_pid_from_socket(sv[0]) {
+        Ok(pid) => {
+            unsafe {
+                libc::close(sv[0]);
+            }
+            pid
+        }
+        Err(pid_err) => {
+            unsafe {
+                libc::close(sv[0]);
+            }
+            let stage_err = read_stage_error(err_rd);
+            unsafe {
+                libc::close(err_rd);
+            }
+            proxy.stop();
+            let _ = wait_for_child_exit_code(child1_pid);
+            if let Some((stage, errno)) = stage_err {
+                return Err(stage_error_to_sandbox_error(stage, errno));
+            }
+            return Err(pid_err);
+        }
+    };
 
     // 7. Start PTY relay (closes parent's copy of slave_fd) BEFORE waiting for child 2 execve/exit.
     let relay = match pty {
@@ -249,6 +278,7 @@ pub fn run_tier1(
             Err(e) => {
                 unsafe {
                     libc::close(err_rd);
+                    let _ = libc::kill(pid1_child, libc::SIGKILL);
                 }
                 proxy.stop();
                 let _ = wait_for_child_exit_code(child1_pid);
@@ -258,7 +288,8 @@ pub fn run_tier1(
         None => None,
     };
 
-    // 8. Check `err_rd` for child 1 / child 2 pre-exec failure (clean EOF = `execve` succeeded!).
+    // 8. Check `err_rd` for child 1 / child 2 pre-exec failure (clean EOF = `execve` succeeded,
+    //    meaning Child 2 has already called `setsid()` so its host PGID == `pid1_child`!).
     let pre_exec_err = read_stage_error(err_rd);
     unsafe {
         libc::close(err_rd);
@@ -272,9 +303,16 @@ pub fn run_tier1(
         return Err(stage_error_to_sandbox_error(stage, errno));
     }
 
+    // Register Child 2 (host PID of PID-namespace init + its own `setsid()` PGID) for live
+    // pause/resume/abort (`CRIT-M3-01`) and `McpObserver` polling (`HIGH-M3-01`).
+    register_unix_child_safely(control, pid1_child);
+
     // 9. Wait for Child 1 (which waits for PID 1 Child 2; kernel atomically SIGKILLs all
     //    descendants in the PID namespace when PID 1 exits!).
     let exit_code = wait_for_child_exit_code(child1_pid);
+
+    // Immediately unregister the PID/PGID once reaped so subsequent signals never touch recycled PIDs.
+    control_guard.mark_exited_now();
 
     if let Some(r) = relay {
         r.finish();
@@ -379,10 +417,6 @@ fn tier1_bootstrap_child(
         }
         break;
     }
-    unsafe {
-        libc::close(sv_fd);
-    }
-
     // 6. Stamp ephemeral proxy port into pre-allocated `envp` buffers (zero allocations!).
     env.set_proxy_port_noalloc(proxy_port);
 
@@ -390,12 +424,19 @@ fn tier1_bootstrap_child(
     // SAFETY: Child 2 performs strictly async-signal-safe syscalls before `execve`.
     let pid1_child = unsafe { libc::fork() };
     if pid1_child < 0 {
-        write_stage_error(err_fd, ChildStage::ForkPid1, last_errno());
+        let err = last_errno();
+        unsafe {
+            libc::close(sv_fd);
+        }
+        write_stage_error(err_fd, ChildStage::ForkPid1, err);
         unsafe { libc::_exit(126) };
     }
 
     if pid1_child == 0 {
-        // Child 2 (PID 1 inside `CLONE_NEWPID`).
+        // Child 2 (PID 1 inside `CLONE_NEWPID`): close bootstrap socket immediately.
+        unsafe {
+            libc::close(sv_fd);
+        }
         // Guarantee `err_fd >= 3` before PTY `dup2(..., 0/1/2)` (`HIGH-07`).
         let err_fd = match ensure_fd_ge_3(err_fd) {
             Ok(fd) => fd,
@@ -466,9 +507,12 @@ fn tier1_bootstrap_child(
         unsafe { libc::_exit(127) };
     }
 
-    // Child 1: close `err_fd`, `pty_slave_fd`, and all stray FDs `>= 3` immediately so parent
-    // sees EOF on `execve`, PTY master sees EOF/EIO on Child 2 exit, and zero stray FDs linger (`HIGH-07`).
+    // Child 1: report Child 2's host PID back to the host supervisor, then close `sv_fd`,
+    // `err_fd`, `pty_slave_fd`, and all stray FDs `>= 3` immediately so parent sees EOF on
+    // `execve`, PTY master sees EOF/EIO on Child 2 exit, and zero stray FDs linger (`HIGH-07`).
+    let _ = send_pid_to_socket(sv_fd, pid1_child);
     unsafe {
+        libc::close(sv_fd);
         libc::close(err_fd);
         if pty_slave_fd >= 0 {
             libc::close(pty_slave_fd);
@@ -1041,6 +1085,73 @@ fn recv_listener_fd(sock_fd: i32) -> Result<(i32, u16), LinuxSandboxError> {
     Err(LinuxSandboxError::ScmRightsFailed(
         "recvmsg returned payload without valid SCM_RIGHTS file descriptor".into(),
     ))
+}
+
+/// Sends Child 2's host PID (`libc::pid_t`) back to the host supervisor over `SOCK_SEQPACKET`.
+/// Strictly async-signal-safe.
+fn send_pid_to_socket(sock_fd: i32, pid: libc::pid_t) -> Result<(), i32> {
+    let buf = pid.to_ne_bytes();
+    loop {
+        // SAFETY: stack buffer valid for `buf.len()` bytes.
+        let n = unsafe {
+            libc::send(
+                sock_fd,
+                buf.as_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        if n < 0 {
+            let err = last_errno();
+            if err == libc::EINTR {
+                continue;
+            }
+            return Err(err);
+        }
+        if n as usize != buf.len() {
+            return Err(libc::EIO);
+        }
+        return Ok(());
+    }
+}
+
+/// Receives Child 2's host PID (`libc::pid_t`) over `SOCK_SEQPACKET` (reusing `SO_RCVTIMEO`).
+fn recv_pid_from_socket(sock_fd: i32) -> Result<libc::pid_t, LinuxSandboxError> {
+    let mut buf = [0u8; std::mem::size_of::<libc::pid_t>()];
+    loop {
+        // SAFETY: stack buffer valid for `buf.len()` bytes.
+        let n = unsafe {
+            libc::recv(
+                sock_fd,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                0,
+            )
+        };
+        if n < 0 {
+            let err = last_errno();
+            if err == libc::EINTR {
+                continue;
+            }
+            return Err(LinuxSandboxError::NamespaceSetupFailed(format!(
+                "recv PID 1 child pid failed: {}",
+                std::io::Error::from_raw_os_error(err)
+            )));
+        }
+        if n as usize != buf.len() {
+            return Err(LinuxSandboxError::NamespaceSetupFailed(format!(
+                "expected {}-byte PID 1 child pid, got {n} bytes (child may have aborted)",
+                buf.len()
+            )));
+        }
+        let pid = libc::pid_t::from_ne_bytes(buf);
+        if pid <= 1 {
+            return Err(LinuxSandboxError::NamespaceSetupFailed(format!(
+                "invalid PID 1 child pid received: {pid}"
+            )));
+        }
+        return Ok(pid);
+    }
 }
 
 /// Collects ONLY the explicitly allowed spec paths that reside under `/tmp/` so they can be

@@ -514,12 +514,18 @@ impl Policy {
     }
 
     /// Loads effective policy from an optional project file path on disk.
+    ///
+    /// Security invariants (`CRIT-M3-04`, `EXP-062`):
+    /// - Rejects symlinks, Windows reparse points, and non-regular files (FIFOs/sockets/devices)
+    ///   BEFORE reading, preventing secret-file disclosure via TOML parse errors or FIFO hangs.
+    /// - Opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix and enforces a strict 1 MiB
+    ///   size cap (`MAX_POLICY_BYTES`) against sparse-file memory exhaustion.
     pub fn load_from_path(
         cli_preset: Option<&str>,
         project_path: Option<&Path>,
     ) -> Result<Self, PolicyError> {
         let content = match project_path {
-            Some(p) => Some(std::fs::read_to_string(p)?),
+            Some(p) => Some(read_bounded_regular_policy_file(p)?),
             None => None,
         };
         Self::load_effective(cli_preset, content.as_deref())
@@ -879,6 +885,106 @@ impl Policy {
             read_write_paths,
             seed_ro_paths,
         })
+    }
+}
+
+/// Maximum permitted size of a `cagebox.toml` policy file (1 MiB, `CRIT-M3-04`).
+pub const MAX_POLICY_BYTES: u64 = 1024 * 1024;
+
+/// Safely reads a policy file without following symlinks/reparse points, without blocking on
+/// FIFOs/special files, and enforcing a strict `MAX_POLICY_BYTES` cap (`CRIT-M3-04`, `EXP-062`).
+pub fn read_bounded_regular_policy_file(path: &Path) -> Result<String, PolicyError> {
+    use std::io::Read;
+
+    let meta = std::fs::symlink_metadata(path)?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(PolicyError::InvalidPath {
+            path: path.display().to_string(),
+            reason: "policy file must not be a symlink or reparse point".into(),
+        });
+    }
+    if !meta.file_type().is_file() {
+        return Err(PolicyError::InvalidPath {
+            path: path.display().to_string(),
+            reason: "policy file must be a regular file (FIFOs/dirs/devices are rejected)".into(),
+        });
+    }
+    if meta.len() > MAX_POLICY_BYTES {
+        return Err(PolicyError::InvalidPath {
+            path: path.display().to_string(),
+            reason: format!(
+                "policy file size {} bytes exceeds maximum allowed {} bytes",
+                meta.len(),
+                MAX_POLICY_BYTES
+            ),
+        });
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return PolicyError::InvalidPath {
+                path: path.display().to_string(),
+                reason: "policy file is a symlink (O_NOFOLLOW rejected)".into(),
+            };
+        }
+        PolicyError::Io(e)
+    })?;
+
+    let fd_meta = file.metadata()?;
+    if !fd_meta.file_type().is_file() {
+        return Err(PolicyError::InvalidPath {
+            path: path.display().to_string(),
+            reason: "opened policy descriptor is not a regular file".into(),
+        });
+    }
+    if fd_meta.len() > MAX_POLICY_BYTES {
+        return Err(PolicyError::InvalidPath {
+            path: path.display().to_string(),
+            reason: format!(
+                "policy file size {} bytes exceeds maximum allowed {} bytes",
+                fd_meta.len(),
+                MAX_POLICY_BYTES
+            ),
+        });
+    }
+
+    let mut buf = Vec::with_capacity((fd_meta.len().min(64 * 1024)) as usize);
+    file.take(MAX_POLICY_BYTES + 1).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > MAX_POLICY_BYTES {
+        return Err(PolicyError::InvalidPath {
+            path: path.display().to_string(),
+            reason: format!(
+                "policy file exceeded maximum allowed {} bytes",
+                MAX_POLICY_BYTES
+            ),
+        });
+    }
+
+    String::from_utf8(buf).map_err(|_| PolicyError::InvalidPath {
+        path: path.display().to_string(),
+        reason: "policy file is not valid UTF-8".into(),
+    })
+}
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
     }
 }
 
