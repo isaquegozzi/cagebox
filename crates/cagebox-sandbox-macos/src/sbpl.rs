@@ -733,6 +733,17 @@ pub fn compile_sbpl_profile_with_options(
     let (canonical_state_dir, escaped_state_dir) = match state_dir {
         Some(p) => {
             let (canon, esc) = prepare_sbpl_path(p, "state_dir")?;
+            if canonical_working_dir.starts_with(&canon)
+                || canonical_tmpdir.starts_with(&canon)
+                || canonical_agent_home
+                    .as_ref()
+                    .is_some_and(|ah| ah.starts_with(&canon))
+            {
+                return Err(MacosSandboxError::InvalidPath(format!(
+                    "state_dir '{}' must not contain working_dir/session_tmpdir/agent_home_dir (pass the projects state dir, not a parent of staging)",
+                    canon.display()
+                )));
+            }
             (Some(canon), Some(esc))
         }
         None => (None, None),

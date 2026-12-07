@@ -1958,9 +1958,15 @@ fn execute_sandbox_backend(
     #[cfg(target_os = "macos")]
     {
         let _ = args;
+        // Pass ONLY `<base_state_dir>/projects` as the Seatbelt denied state_dir (protecting
+        // recorder.db, cas/, snapshots/, quarantine/, and handoff.lock for every project).
+        // Under `(deny default)`, sibling sessions in `staging/` and `agent-home/` are ALREADY
+        // denied, whereas denying `base_state_dir` itself would override the explicit allow rules
+        // for this session's `staging/<sid>`, `staging/<sid>-tmp`, and `agent-home/<sid>`.
+        let projects_state_dir = base_state_dir.join("projects");
         cagebox_sandbox_macos::run_sandboxed_with_control(
             spec,
-            Some(base_state_dir),
+            Some(&projects_state_dir),
             Some(proxy_sink),
             Some(control.clone()),
         )
