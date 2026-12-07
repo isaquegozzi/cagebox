@@ -1,6 +1,6 @@
 # CageBox — Arquitetura & Especificação Técnica (v0.1)
 
-> **Status:** M0 Spec (Revisada Pós-Auditoria Red-Team — Aguardando Aprovação)  
+> **Status:** v0.1 Implementado & Verificado (6 crates, CI Multi-OS Linux/macOS/Windows)  
 > **Repositório:** `https://github.com/isaquegozzi/cagebox`  
 > **Documentos Complementares:** [THREAT_MODEL.md](./THREAT_MODEL.md) | [cagebox.toml](../cagebox.toml)
 
@@ -23,7 +23,7 @@ O projeto é estruturado em um workspace Cargo com **exatamente 6 crates** com f
 ```mermaid
 flowchart TD
     CLI["cagebox-cli<br/>(Binário único, CLI/TUI, orquestrador, backend Windows)"]
-    LIN["cagebox-sandbox-linux<br/>(Landlock ABI v1-v10, userns/netns/mountns/pidns, SCM_RIGHTS, seccomp-bpf, PTY)"]
+    LIN["cagebox-sandbox-linux<br/>(Landlock ABI v1-v11+, userns/netns/mountns/pidns, SCM_RIGHTS, seccomp-bpf, PTY)"]
     MAC["cagebox-sandbox-macos<br/>(Seatbelt SBPL compiler -f, /private + firmlink guard, PTY proxy, PGID reap)"]
     HND["cagebox-handoff<br/>(Detector recursivo case-insensitive, parsers Git/JSON/TOML, Quarentena BLAKE3, diff 3-way)"]
     SNP["cagebox-snapshot<br/>(CoW/CAS Snapshot, rewind SQLite Backup API, Flight Recorder keyed-BLAKE3, Spiral watcher, Receipt)"]
@@ -284,17 +284,17 @@ Um watcher leve (`notify` sobre `inotify`/`FSEvents`/`ReadDirectoryChangesW` com
 ## 5. Interface CLI (`cagebox`)
 
 ```text
-cagebox run [--preset <name>] [--policy <path>] [--mode staged|live] [--strict-netns] [--allow-audit-only] [--non-interactive] -- <cmd> [args...]
-cagebox init [--preset claude|codex|opencode|cursor|agy]          # Gera cagebox.toml no projeto
-cagebox doctor                                                    # Audita kernel, Landlock ABI, userns/AppArmor, Btrfs/APFS, Seatbelt, stagings órfãos
-cagebox status                                                    # Mostra última/ativa sessão, tier, quarentena pendente e último checkpoint
-cagebox preset list | show <name>                                 # Inspeciona presets embarcados
-cagebox handoff [list | show <id> | approve <id> | reject <id>]   # Revisa itens em quarentena (diff colorido)
-cagebox snapshots [list | diff <step-a> <step-b>]                 # Lista checkpoints e diferenças
-cagebox rewind <step> [--session <id>] [--dry-run] [--clean-excluded]
-cagebox log [--session <id>] [--kind net_deny|spiral|...]         # Consulta Flight Recorder SQLite
-cagebox receipt [<session-id>] [--format markdown|json]           # Exporta Proof-of-Execution Receipt
-cagebox receipt verify <receipt.json>                             # Verifica integridade do Receipt
+cagebox run [--preset <name>] [--policy <path>] [--mode staged|live] [--strict-netns] [--allow-degraded-live] [--allow-no-net-enforce] [--allow-audit-only] [--non-interactive] -- <cmd> [args...]
+cagebox init [--preset claude|codex|opencode|cursor|agy] [--force] # Gera cagebox.toml no projeto
+cagebox doctor [--sweep]                                           # Audita kernel, Landlock ABI, userns/AppArmor, Btrfs/APFS, Seatbelt, stagings órfãos
+cagebox status [--session <id>]                                    # Mostra última/especificada sessão, tier, quarentena pendente e último checkpoint
+cagebox preset list | show <name>                                  # Inspeciona presets embarcados
+cagebox handoff [list | show <id> | approve <id> [--allow-drift] | reject <id>] [--session <id>]
+cagebox snapshots [list | diff <step-a> <step-b>] [--session <id>] # Lista checkpoints e diferenças
+cagebox rewind <step> [--session <id>] [--dry-run] [--clean-excluded] [--no-pre-rewind]
+cagebox log [--session <id>] [--kind net_deny|spiral_alert|mcp_detected|...] [--limit <n>] [--json]
+cagebox receipt [<session-id>] [--format markdown|json] [--out <path>]
+cagebox receipt verify <receipt.json> [--offline]                  # Verifica integridade do Receipt (fail-closed sem recorder.db)
 ```
 
 ---
@@ -320,7 +320,7 @@ Arquivos de referência: [cagebox.toml](../cagebox.toml), [presets/claude.toml](
 ## 7. Convenções de Engenharia, Qualidade e CI
 
 - **Gates Obrigatórios por Marco:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
-- **Exploit-TDD (`EXP-001`–`EXP-036`):** cada crate possui testes unitários + suíte dedicada `tests/exploit_*.rs` cobrindo os 36 vetores catalogados em [THREAT_MODEL.md](./THREAT_MODEL.md). Todo novo bypass descoberto pelo Red-Team em M1–M4 vira teste de regressão permanente.
+- **Exploit-TDD (`EXP-001`–`EXP-078`):** cada crate possui testes unitários + suítes dedicadas `tests/exploit_*.rs` / `tests/e2e_session_lifecycle.rs` cobrindo os **78 vetores** catalogados em [THREAT_MODEL.md](./THREAT_MODEL.md) (incluindo todas as regressões permanentes descobertas nas auditorias Red-Team M0–M3).
 - **CI Multi-OS (GitHub Actions):**
   - `ubuntu-latest`: testa **ambos** os modos — default Ubuntu 24.04 (Tier 2: Landlock + seccomp) **e** job com `userns` habilitado (Tier 1: `userns + mount-ns + netns + pidns + SCM_RIGHTS + Landlock + seccomp`).
   - `macos-latest`: valida `cagebox-sandbox-macos` real com `sandbox-exec -f`, bloqueio de `~/.ssh`, firmlink `/System/Volumes/Data`, Mach XPC, `mDNSResponder`, proxy allowlist, Quarentena case-insensitive em APFS e `rewind` APFS.

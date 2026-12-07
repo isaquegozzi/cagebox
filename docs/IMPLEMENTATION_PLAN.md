@@ -1,7 +1,7 @@
 # CageBox — Plano de Implementação (M1–M4)
 
-> **Gate Atual:** **M0 concluído e auditado pelo Red-Team — aguardando sua revisão/aprovação antes de iniciar M1.**  
-> **Workspace Local:** `/home/isaque/.gemini/antigravity/scratch/cagebox`  
+> **Status:** **M0–M4 Concluídos & Verificados** (Auditado por 4 Gates Red-Team; catálogo `EXP-001`–`EXP-078`; CI Multi-OS Linux T1/T2 + macOS Seatbelt + Windows)  
+> **Repositório:** `https://github.com/isaquegozzi/cagebox`  
 > **Especificações Congeladas (M0):** [THREAT_MODEL.md](./THREAT_MODEL.md) | [ARCHITECTURE.md](./ARCHITECTURE.md) | [cagebox.toml](../cagebox.toml) | [presets/](../presets/)
 
 ---
@@ -119,11 +119,3 @@ flowchart LR
 2. **Demo Reproduzível de Exploit (`examples/exploit-demo/`):** script/agente malicioso simulado tentando em sequência (a) ler `~/.ssh/id_rsa_fake` e `.env`, (b) exfiltrar via curl/TCP direto para domínio não autorizado, (c) envenenar `.git/hooks/pre-commit` + `package.json` `postinstall`, (d) apagar banco SQLite local — mostrando bloqueio em tempo real, quarentena em diff colorido, `cagebox rewind 0` recuperando o SQLite intacto e geração do PR Receipt.
 3. **Documentação & Publicação:** `README.md` visual (diagramas Mermaid, matriz honesta por SO, quickstart 1 comando, demo output), publicação em `https://github.com/isaquegozzi/cagebox` (com CI 100% verde em Ubuntu + macOS + Windows) e atualização de `isaquegozzi/isaquegozzi` (somente após sua confirmação de release).
 4. **Red-Team Gate Final M4 (`EXP-024` + revisão geral de higiene Git).**
-
----
-
-## Pontos de Decisão para Sua Revisão Antes de M1
-
-1. **Workspace padrão `staged` + `agent_state_mode = "ephemeral_overlay"`:** concorda com esses defaults fail-closed (onde `live` e `host_rw` existem como opt-ins explícitos)?
-2. **Política `.git/**` no handoff (`sync_git_dir = false` por padrão):** no modo `staged`, apenas alterações do *working tree* sincronizam ao host (evitando smuggling via `.git/objects`/`refs/stash`/`.git/modules`), cabendo ao dev fazer `git commit` no host — concorda ou prefere `sync_git_dir = true` com quarentena em todo `.git/**`?
-3. **Escopo de criação do repo GitHub:** criaremos o repositório `isaquegozzi/cagebox` no GitHub ao iniciar M1/M4 (ou assim que você aprovar para testar CI `macos-latest` já no fim de M1/M2)?

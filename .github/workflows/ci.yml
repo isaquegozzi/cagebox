@@ -37,6 +37,8 @@ jobs:
           cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns || true
       - name: Run full workspace & exploit tests (default Ubuntu 24.04)
         run: cargo test --workspace -- --nocapture
+      - name: Run live reproducible exploit demo (Linux Tier 2)
+        run: NO_COLOR=1 ./examples/exploit-demo/run_demo.sh
 
   linux-tier1-userns:
     name: Linux Tier 1 (userns + netns + mountns + pidns + SCM_RIGHTS)
@@ -51,6 +53,8 @@ jobs:
           unshare --user --net --mount --pid --fork --map-root-user true
       - name: Run full workspace & Tier 1/Tier 2 exploit tests
         run: cargo test --workspace -- --nocapture
+      - name: Run live reproducible exploit demo (Linux Tier 1)
+        run: NO_COLOR=1 ./examples/exploit-demo/run_demo.sh
 
   macos-seatbelt:
     name: macOS Seatbelt (macos-latest real sandbox-exec)
@@ -69,6 +73,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run full workspace & real macOS Seatbelt exploit tests
         run: cargo test --workspace -- --nocapture
+      - name: Run live reproducible exploit demo (macOS Seatbelt)
+        run: NO_COLOR=1 ./examples/exploit-demo/run_demo.sh
       - name: Dump macOS Seatbelt unified log on failure
         if: failure()
         run: log show --last 2m --style syslog --predicate 'eventMessage CONTAINS "Sandbox:"' 2>/dev/null | tail -n 50 || true
